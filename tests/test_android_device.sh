@@ -226,11 +226,15 @@ ADB_ISUB=1
 # file (-1 until something sets it), ADB_ISUB_SLOT as slot 0's subscription
 # (none when empty) and ADB_ISUB_SIM as its SIM state. The carrier config
 # reload chooses subscription 1 as the default only with
-# ADB_RELOAD_CHOOSES_DEFAULT=1; setDefaultDataSubId always sets it. ADB_SDK is
-# the guest's API level.
+# ADB_RELOAD_CHOOSES_DEFAULT=1; setDefaultDataSubId sets it unless
+# ADB_SET_DEFAULT_REFUSED=1, which answers with a SecurityException instead.
+# With ADB_ISUB_HANG_AFTER_RELOAD=1, `dumpsys isub` never answers between the
+# reload and setDefaultDataSubId. ADB_SDK is the guest's API level.
 ADB_ISUB_SLOT=1
 ADB_ISUB_SIM=LOADED
 ADB_RELOAD_CHOOSES_DEFAULT=1
+ADB_SET_DEFAULT_REFUSED=0
+ADB_ISUB_HANG_AFTER_RELOAD=0
 ADB_SDK=35
 adb_default_data() {
   cat "$TEST_DIR/adb-default-data" 2>/dev/null || printf '%s\n' -1
@@ -419,6 +423,7 @@ adb() {
       printf '%s\n' '  mCallState=0' '  mDataConnectionState=0' '  mServiceState=Voice: IN_SERVICE'
       ;;
     *" shell dumpsys isub")
+      [[ ! -f "$TEST_DIR/adb-isub-hang" ]] || exec sleep 60
       if [[ "$ADB_ISUB" -eq 0 ]]; then
         printf '%s\n' "Can't find service: isub"
         return 1
@@ -437,9 +442,15 @@ adb() {
     *" shell getprop ro.build.version.sdk") printf '%s\r\n' "$ADB_SDK" ;;
     *" shell service call carrier_config 5 i32 0 s16 LOADED")
       [[ "$ADB_RELOAD_CHOOSES_DEFAULT" -ne 1 ]] || printf '%s\n' 1 >"$TEST_DIR/adb-default-data"
+      [[ "$ADB_ISUB_HANG_AFTER_RELOAD" -ne 1 ]] || : >"$TEST_DIR/adb-isub-hang"
       printf '%s\r\n' "Result: Parcel(00000000    '....')"
       ;;
     *" shell service call isub 31 i32 "*)
+      rm -f "$TEST_DIR/adb-isub-hang"
+      if [[ "$ADB_SET_DEFAULT_REFUSED" -eq 1 ]]; then
+        printf '%s\r\n' "Result: Parcel(ffffffff 0000001a 00650053 00750063 '........S.e.c.u')"
+        return 0
+      fi
       polls="$*"
       printf '%s\n' "${polls##* }" >"$TEST_DIR/adb-default-data"
       printf '%s\r\n' "Result: Parcel(00000000    '....')"
@@ -941,7 +952,8 @@ reset_adb_tcp() {
   rm -f "$TEST_DIR/adb-tcpip" "$TEST_DIR/adb-tcp-connected" "$TEST_DIR/adb-offline-polls" \
     "$TEST_DIR/adb-tcp-registered" "$TEST_DIR/adb-tcp-stale-connects" "$TEST_DIR/adb-redir" \
     "$TEST_DIR/adb-redir-refusals" "$TEST_DIR/adb-tcp-booting" "$TEST_DIR/adb-transport.log" \
-    "$TEST_DIR/adb-tcp-online-after" "$TEST_DIR/adb-eth0" "$TEST_DIR/adb-default-data"
+    "$TEST_DIR/adb-tcp-online-after" "$TEST_DIR/adb-eth0" "$TEST_DIR/adb-default-data" \
+    "$TEST_DIR/adb-isub-hang"
   : >"$ADB_LOG"
   NOTES=""
   ADB_TCP_ANSWERS=1
@@ -956,6 +968,8 @@ reset_adb_tcp() {
   ADB_ISUB_SLOT=1
   ADB_ISUB_SIM=LOADED
   ADB_RELOAD_CHOOSES_DEFAULT=1
+  ADB_SET_DEFAULT_REFUSED=0
+  ADB_ISUB_HANG_AFTER_RELOAD=0
   ADB_SDK=35
   unset ANDROID_ADB_SERIAL ANDROID_EMULATOR_SERIAL ANDROID_ADB_TCP_SWITCH E2E_DEVICE_ID
 }
@@ -1446,21 +1460,55 @@ unset ANDROID_ADB_TCP_RETRY_TIMEOUT_SECONDS ANDROID_ADB_TCP_TIMEOUT_SECONDS
 [[ "$(grep -c ' service call ' "$ADB_LOG")" -eq 1 ]]
 ! grep -Eq '^== eth0' "$TEST_DIR/adb-transport.log" || exit 1
 ! grep -Eq ' svc |settings put| cmd ' "$ADB_LOG" || exit 1
-# A reload that does not choose a default is waited on for
-# ANDROID_DEFAULT_DATA_WAIT_SECONDS (overshot by one 5 s sleep here), then the
-# loaded subscription is set as the default, once, and read back.
+# A reload that does not choose a default is waited on until
+# ANDROID_DEFAULT_DATA_WAIT_SECONDS have passed and no longer: the last sleep is
+# cut to the time left (this sleep moves the clock on by its argument and
+# records it). Then the loaded subscription is set as the default, once, and
+# read back.
 reset_adb_tcp
 ADB_RELOAD_CHOOSES_DEFAULT=0
 ANDROID_DEFAULT_DATA_WAIT_SECONDS=12
+sleep() { printf '%s\n' "$1" >>"$TEST_DIR/sleeps"; SECONDS=$((SECONDS + $1)); }
+: >"$TEST_DIR/sleeps"
 STARTED_AT=$SECONDS
 select_android_default_data_subscription emulator-5554 >"$TEST_DIR/select" 2>&1
-# Three sleeps (15 s here), plus up to 2 s the reads themselves take.
-(( SECONDS - STARTED_AT <= 19 ))
-grep -Eq '^default data subscription -1 after the carrier config reload \(\+1[5-7]s\); setting it to 1$' "$TEST_DIR/select"
+# 12 s of sleeps at most, plus up to 2 s the reads themselves take.
+(( SECONDS - STARTED_AT <= 14 ))
+[[ "$(awk '{ s += $1 } END { print s + 0 }' "$TEST_DIR/sleeps")" -le 12 ]]
+! grep -Eqv '^[1-5]$' "$TEST_DIR/sleeps" || exit 1
+grep -Eq '^default data subscription -1 after the carrier config reload \(\+1[2-4]s\); setting it to 1$' "$TEST_DIR/select"
 grep -Fxq "setDefaultDataSubId(1): Result: Parcel(00000000    '....')" "$TEST_DIR/select"
 grep -Fxq 'default data subscription 1 after setDefaultDataSubId' "$TEST_DIR/select"
 [[ "$(grep -c ' service call isub ' "$ADB_LOG")" -eq 1 ]]
 [[ "$(first_line ' service call isub 31 i32 1$' "$ADB_LOG")" -gt "$(first_line ' service call carrier_config ' "$ADB_LOG")" ]]
+# A read that hangs during the wait is cut off at the time left, not after its
+# own 10 s, and the default is still set.
+reset_adb_tcp
+ADB_RELOAD_CHOOSES_DEFAULT=0
+ADB_ISUB_HANG_AFTER_RELOAD=1
+ANDROID_DEFAULT_DATA_WAIT_SECONDS=3
+STARTED_AT=$SECONDS
+select_android_default_data_subscription emulator-5554 >"$TEST_DIR/select" 2>&1
+(( SECONDS - STARTED_AT <= 6 ))
+grep -Eq '^default data subscription unreadable after the carrier config reload \(\+[34]s\); setting it to 1$' "$TEST_DIR/select"
+grep -Fxq 'default data subscription 1 after setDefaultDataSubId' "$TEST_DIR/select"
+sleep() { SECONDS=$((SECONDS + 5)); }
+# A refused setDefaultDataSubId (the default reads back -1) is logged, and the
+# switch still ends on the emulator pipe without failing the run.
+reset_adb_tcp
+printf '%s\n' down >"$TEST_DIR/adb-eth0"
+ADB_RELOAD_CHOOSES_DEFAULT=0
+ADB_SET_DEFAULT_REFUSED=1
+ANDROID_DEFAULT_DATA_WAIT_SECONDS=10
+ANDROID_ADB_TCP_TIMEOUT_SECONDS=1
+use_android_adb_over_tcp emulator-5554 "$TEST_DIR/adb-transport.log" >"$TEST_DIR/tcp-output"
+unset ANDROID_ADB_TCP_TIMEOUT_SECONDS
+[[ "$ANDROID_ADB_SERIAL" == emulator-5554 && "$ANDROID_ADB_TCP_SWITCH" == timeout ]]
+[[ "$(grep -Ec '^::warning::' "$TEST_DIR/tcp-output")" -eq 1 ]]
+grep -Fxq "setDefaultDataSubId(1): Result: Parcel(ffffffff 0000001a 00650053 00750063 '........S.e.c.u')" \
+  "$TEST_DIR/adb-transport.log"
+grep -Fxq 'default data subscription -1 after setDefaultDataSubId' "$TEST_DIR/adb-transport.log"
+[[ "$(grep -c ' service call isub 31 ' "$ADB_LOG")" -eq 1 ]]
 # A reload that never answers is cut off, and the default is still set.
 reset_adb_tcp
 ADB_HANG_ON='* service call carrier_config *'
@@ -1528,6 +1576,33 @@ grep -q '^15: eth0: ' "$TEST_DIR/evidence"
 [[ "$(wc -l <"$ADB_LOG" | tr -d ' ')" -eq 1 ]]
 ANDROID_DATA_LINK_CAPTURE_SECONDS=30
 unset ADB_HANG_ON ADB_SLOW_ON capture_headers
+# A capture that stops on a query adb did not answer skips the default data
+# subscription too, in one line.
+reset_adb_tcp
+printf '%s\n' down >"$TEST_DIR/adb-eth0"
+ANDROID_DATA_LINK_CAPTURE_SECONDS=3
+ADB_HANG_ON='* emu gsm status'
+ANDROID_ADB_TCP_TIMEOUT_SECONDS=1
+use_android_adb_over_tcp emulator-5554 "$TEST_DIR/adb-transport.log" >"$TEST_DIR/tcp-output"
+[[ "$ANDROID_ADB_SERIAL" == emulator-5554 && "$ANDROID_ADB_TCP_SWITCH" == timeout ]]
+grep -Eq '^-- emu gsm status timed out after [23]s, capture stopped; skipped: ' "$TEST_DIR/adb-transport.log"
+[[ "$(grep -Fxc -- '-- adb stopped answering during the capture; default data subscription not checked' "$TEST_DIR/adb-transport.log")" -eq 1 ]]
+! grep -Eq ' dumpsys isub| getprop ro\.build| service call ' "$ADB_LOG" || exit 1
+! grep -q 'default data subscription [-0-9u]' "$TEST_DIR/adb-transport.log" || exit 1
+# A capture that only ran out of time (adb answered, slowly) still selects.
+reset_adb_tcp
+printf '%s\n' down >"$TEST_DIR/adb-eth0"
+ANDROID_DATA_LINK_CAPTURE_SECONDS=1
+ADB_HANG_ON=''
+ADB_SLOW_ON='* shell ip -o link'
+use_android_adb_over_tcp emulator-5554 "$TEST_DIR/adb-transport.log" >"$TEST_DIR/tcp-output"
+unset ANDROID_ADB_TCP_TIMEOUT_SECONDS
+grep -Eq '^-- capture deadline reached; skipped: ' "$TEST_DIR/adb-transport.log"
+grep -Eq '^== default data subscription -1 with subscription 1 loaded; reloading the carrier config ' \
+  "$TEST_DIR/adb-transport.log"
+! grep -q 'adb stopped answering' "$TEST_DIR/adb-transport.log" || exit 1
+ANDROID_DATA_LINK_CAPTURE_SECONDS=30
+unset ADB_HANG_ON ADB_SLOW_ON
 # An eth0 the link dump has no line for is left alone, and what the dump
 # returned goes in the log.
 reset_adb_tcp

@@ -266,7 +266,8 @@ android_guest_link_state() {
 # time left (android_run_until's 2 s floor can take the last one a few seconds
 # past it). Once the deadline has passed, or after the first query that is cut
 # off (adb is then not answering), the queries left are skipped and named in
-# one line.
+# one line. A cut-off query also sets android_capture_timed_out, so what runs
+# after the capture can skip adb as well.
 ANDROID_DATA_LINK_CAPTURE_SECONDS=30
 
 # One query of that capture: a name for the log, its own limit in seconds, then
@@ -291,6 +292,7 @@ android_capture_query() {
     [[ -z "$android_capture_output" ]] || android_capture_output+=$'\n'
     android_capture_output+="(gave up after ${seconds}s)"
     android_capture_stop="$name timed out after ${seconds}s, capture stopped"
+    android_capture_timed_out=1
   fi
   return 0
 }
@@ -310,6 +312,7 @@ capture_android_data_link_evidence() {
   local serial="$1" setting radio="" main=""
   android_capture_deadline=$((SECONDS + ANDROID_DATA_LINK_CAPTURE_SECONDS))
   android_capture_stop=""
+  android_capture_timed_out=""
   android_capture_skipped=""
   if android_capture_query 'ip -o link' 10 adb -s "$serial" shell ip -o link; then
     printf -- '-- ip -o link\n%s\n' "$android_capture_output"
@@ -367,10 +370,12 @@ capture_android_data_link_evidence() {
 
 # The default data subscription, SIM slot 0's subscription and that slot's SIM
 # state, from one `dumpsys isub`: "<default> <subId or -> <state or ->", or
-# nothing when the dump has no defaultDataSubId line.
+# nothing when the dump has no defaultDataSubId line. The read gets 10 s, or
+# less when an optional deadline (an absolute $SECONDS value) comes sooner.
 android_default_data_subscription() {
-  local dump
-  dump=$(android_run_until $((SECONDS + 10)) adb -s "$1" shell dumpsys isub 2>/dev/null | tr -d '\r' || true)
+  local limit=$((SECONDS + 10)) dump
+  [[ -z "${2:-}" ]] || (( $2 >= limit )) || limit=$2
+  dump=$(android_run_until "$limit" adb -s "$1" shell dumpsys isub 2>/dev/null | tr -d '\r' || true)
   awk '
     def == "" && /^[[:space:]]*defaultDataSubId=-?[0-9]+[[:space:]]*$/ {
       def = $0; sub(/^[[:space:]]*defaultDataSubId=/, "", def); sub(/[[:space:]]*$/, "", def)
@@ -386,7 +391,9 @@ android_default_data_subscription() {
 }
 
 # How long the fallback waits for telephony to choose a default data
-# subscription after the carrier config reload below, before it sets one.
+# subscription after the carrier config reload below, before it sets one. It
+# is a deadline: each read gets at most the time left (android_run_until's 2 s
+# floor can take the last one a little past it) and no sleep runs past it.
 ANDROID_DEFAULT_DATA_WAIT_SECONDS=40
 
 # A boot can load the SIM and still never choose a default data subscription,
@@ -404,13 +411,13 @@ ANDROID_DEFAULT_DATA_WAIT_SECONDS=40
 # those listeners) and waits up to ANDROID_DEFAULT_DATA_WAIT_SECONDS for the
 # default to be chosen; if it still is not, it sets it to that subscription
 # (ISub.setDefaultDataSubId). The shell holds MODIFY_PHONE_STATE, which both
-# need. `service call` takes transaction numbers, and 5 and 31 are those two
-# methods' on API 35 only, so another API level only logs. The data call then
-# comes up in its own time, and the retry after the build dials again. Every
-# step is logged and nothing here can fail the switch. With no subscription
-# loaded (a radio that never came on) it only says so.
+# need. `service call` takes transaction numbers; 5 and 31 are those two
+# methods, verified for API 35, so another API level only logs. The data call
+# then comes up in its own time, and the retry after the build dials again.
+# Every step is logged and nothing here can fail the switch. With no
+# subscription loaded (a radio that never came on) it only says so.
 select_android_default_data_subscription() {
-  local serial="$1" state default sub sim sdk out started deadline
+  local serial="$1" state default sub sim sdk out started deadline left
   state=$(android_default_data_subscription "$serial")
   read -r default sub sim <<<"$state"
   if [[ -z "$state" ]]; then
@@ -437,14 +444,15 @@ select_android_default_data_subscription() {
   started=$SECONDS
   deadline=$((SECONDS + ANDROID_DEFAULT_DATA_WAIT_SECONDS))
   while true; do
-    read -r default _ <<<"$(android_default_data_subscription "$serial")"
+    read -r default _ <<<"$(android_default_data_subscription "$serial" "$deadline")"
     if [[ -n "$default" && "$default" != -1 ]]; then
       printf 'default data subscription %s after the carrier config reload (+%ss)\n' \
         "$default" $((SECONDS - started))
       return 0
     fi
-    (( SECONDS < deadline )) || break
-    sleep 5
+    left=$((deadline - SECONDS))
+    (( left > 0 )) || break
+    sleep $(( left < 5 ? left : 5 ))
   done
   printf 'default data subscription %s after the carrier config reload (+%ss); setting it to %s\n' \
     "${default:-unreadable}" $((SECONDS - started)) "$sub"
@@ -602,7 +610,13 @@ use_android_adb_over_tcp() {
         android_run_until $((SECONDS + 5)) adb disconnect "$tcp_serial" 2>&1 || true
         printf -- '-- guest data link at fallback (%s)\n' "$(date -u +%H:%M:%S)"
         capture_android_data_link_evidence "$emulator_serial"
-        select_android_default_data_subscription "$emulator_serial"
+        # A query the capture had to cut off means adb is not answering, and
+        # the select would only spend its reads on it.
+        if [[ -n "$android_capture_timed_out" ]]; then
+          printf -- '-- adb stopped answering during the capture; default data subscription not checked\n'
+        else
+          select_android_default_data_subscription "$emulator_serial"
+        fi
       } >>"$log" 2>&1
       ANDROID_ADB_TCP_SWITCH=timeout
       printf '::warning::adb transport: emulator pipe (%s); adbd did not answer on %s within %ss\n' \
