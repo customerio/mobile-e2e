@@ -151,6 +151,8 @@ flows/
   shared/
     android_startup_ready.yaml # Android launcher-ANR recovery plus a bounded
                                # wait for the caller's STARTUP_READY_ID.
+    dismiss_keyboard.yaml      # Dismiss the soft keyboard: a neutral tap on iOS,
+                               # hideKeyboard on Android.
   campaign_141.yaml            # Full E2E loop: SDK identify → backend → campaign
                                # 141 → delivered push → notification tap → opened,
                                # plus the campaign's in-app and inline actions.

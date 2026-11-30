@@ -42,11 +42,13 @@ name: Smoke — identify → custom event persisted
 - tapOn:
     id: "first_name_input"
 - inputText: "Maestro Tester"
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "email_input"
 - inputText: ${output.email}
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "login_button"
 
@@ -182,19 +184,8 @@ name: Smoke — identify → custom event persisted
 - tapOn:
     id: "property_value_input"
 - inputText: ${output.run_id}
-# UIKit's custom-event fields need a neutral tap, while Android's Gboard needs
-# the native keyboard command before the form can scroll to its submit button.
 - runFlow:
-    when:
-      platform: iOS
-    commands:
-      - tapOn:
-          point: "50%,25%"
-- runFlow:
-    when:
-      platform: Android
-    commands:
-      - hideKeyboard
+    file: shared/dismiss_keyboard.yaml
 - scrollUntilVisible:
     element:
       text: "^Send Event$"

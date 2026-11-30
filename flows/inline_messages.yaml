@@ -32,11 +32,13 @@ name: Inline in-app — render + position template
 - tapOn:
     id: "first_name_input"
 - inputText: "Maestro Inline Tester"
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "email_input"
 - inputText: ${output.email}
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "login_button"
 
@@ -59,15 +61,18 @@ name: Inline in-app — render + position template
 - tapOn:
     id: "event_name_input"
 - inputText: "maestro_show_inline"
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "property_name_input"
 - inputText: "run_id"
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "property_value_input"
 - inputText: ${output.run_id}
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - scrollUntilVisible:
     element:
       text: "^Send Event$"

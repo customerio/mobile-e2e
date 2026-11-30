@@ -22,11 +22,13 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
 - tapOn:
     id: "first_name_input"
 - inputText: "Maestro Live Activities Tester"
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "email_input"
 - inputText: ${output.email}
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 # Fail at the actual cause if a stale XCUITest keyboard session drops input.
 # Rebooting the selected Simulator restores input without changing app state.
 - assertVisible:
