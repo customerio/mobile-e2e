@@ -222,6 +222,19 @@ adb_tcp_listening() {
 ADB_ETH0_LATE=0
 ADB_ETH0_IP=1
 ADB_ISUB=1
+# `dumpsys isub` reports the default data subscription in the adb-default-data
+# file (-1 until something sets it), ADB_ISUB_SLOT as slot 0's subscription
+# (none when empty) and ADB_ISUB_SIM as its SIM state. The carrier config
+# reload chooses subscription 1 as the default only with
+# ADB_RELOAD_CHOOSES_DEFAULT=1; setDefaultDataSubId always sets it. ADB_SDK is
+# the guest's API level.
+ADB_ISUB_SLOT=1
+ADB_ISUB_SIM=LOADED
+ADB_RELOAD_CHOOSES_DEFAULT=1
+ADB_SDK=35
+adb_default_data() {
+  cat "$TEST_DIR/adb-default-data" 2>/dev/null || printf '%s\n' -1
+}
 adb_eth0_state() {
   cat "$TEST_DIR/adb-${1:-eth0}" 2>/dev/null || printf '%s\n' up
 }
@@ -410,14 +423,26 @@ adb() {
         printf '%s\n' "Can't find service: isub"
         return 1
       fi
-      printf '%s\r\n' 'SubscriptionManagerService:' 'Active modem count=1' 'Logical SIM slot sub id mapping:' \
-        '  Logical SIM slot 0: subId=1' 'ICCID:' '  slot 0: 8901410321111851****' '' 'defaultSubId=1' \
+      printf '%s\r\n' 'SubscriptionManagerService:' 'Active modem count=1' 'Logical SIM slot sub id mapping:'
+      [[ -z "$ADB_ISUB_SLOT" ]] || printf '  Logical SIM slot 0: subId=%s\r\n' "$ADB_ISUB_SLOT"
+      printf '%s\r\n' 'ICCID:' '  slot 0: 8901410321111851****' '' 'defaultSubId=1' \
         '  subId=1 iccId=8901410321111851**** cardString=8901410321111851**** cardId=0 carrierId=1' \
         '  [subId=2 ICCID=89014103211118510720]' \
-        'defaultDataSubId=-1' 'activeDataSubId=-1' 'areAllSubscriptionsLoaded=true' 'mSimState[0]=LOADED' \
+        "defaultDataSubId=$(adb_default_data)" 'activeDataSubId=-1' 'areAllSubscriptionsLoaded=true' \
+        "mSimState[0]=$ADB_ISUB_SIM" \
         'All subscriptions:' '  [SubscriptionInfoInternal: id=1 iccId=8901410321111851****]'
       for polls in $(seq 1 30); do printf '  history %s\r\n' "$polls"; done
       printf '%s\r\n' '  subId=9 (past the head)'
+      ;;
+    *" shell getprop ro.build.version.sdk") printf '%s\r\n' "$ADB_SDK" ;;
+    *" shell service call carrier_config 5 i32 0 s16 LOADED")
+      [[ "$ADB_RELOAD_CHOOSES_DEFAULT" -ne 1 ]] || printf '%s\n' 1 >"$TEST_DIR/adb-default-data"
+      printf '%s\r\n' "Result: Parcel(00000000    '....')"
+      ;;
+    *" shell service call isub 31 i32 "*)
+      polls="$*"
+      printf '%s\n' "${polls##* }" >"$TEST_DIR/adb-default-data"
+      printf '%s\r\n' "Result: Parcel(00000000    '....')"
       ;;
     *" logcat -d -b main")
       printf '%s\n' 'I ActivityManager: Start proc com.android.phone' \
@@ -916,7 +941,7 @@ reset_adb_tcp() {
   rm -f "$TEST_DIR/adb-tcpip" "$TEST_DIR/adb-tcp-connected" "$TEST_DIR/adb-offline-polls" \
     "$TEST_DIR/adb-tcp-registered" "$TEST_DIR/adb-tcp-stale-connects" "$TEST_DIR/adb-redir" \
     "$TEST_DIR/adb-redir-refusals" "$TEST_DIR/adb-tcp-booting" "$TEST_DIR/adb-transport.log" \
-    "$TEST_DIR/adb-tcp-online-after" "$TEST_DIR/adb-eth0"
+    "$TEST_DIR/adb-tcp-online-after" "$TEST_DIR/adb-eth0" "$TEST_DIR/adb-default-data"
   : >"$ADB_LOG"
   NOTES=""
   ADB_TCP_ANSWERS=1
@@ -928,6 +953,10 @@ reset_adb_tcp() {
   ADB_ETH0_LATE=0
   ADB_ETH0_IP=1
   ADB_ISUB=1
+  ADB_ISUB_SLOT=1
+  ADB_ISUB_SIM=LOADED
+  ADB_RELOAD_CHOOSES_DEFAULT=1
+  ADB_SDK=35
   unset ANDROID_ADB_SERIAL ANDROID_EMULATOR_SERIAL ANDROID_ADB_TCP_SWITCH E2E_DEVICE_ID
 }
 # TCP is on by default in CI and headless runs; these tests run as headless.
@@ -1393,8 +1422,19 @@ grep -Fxq 'D DataNetwork-1: setupDataCall: failed' "$TEST_DIR/setup"
 grep -Fxq 'D RetryManager: next retry in 60000ms' "$TEST_DIR/setup"
 ! grep -Eq 'TelephonyNetworkFactory|PhoneSwitcher' "$TEST_DIR/setup" || exit 1
 ! grep -Eq 'mCallState|SIGNAL_STRENGTH|Poll ServiceState' "$TEST_DIR/evidence" || exit 1
+# After the capture, a boot with subscription 1 loaded and no default data
+# subscription gets the SIM's carrier config reloaded, and here that chooses
+# the default at once, so nothing is set by hand.
+grep -Eq '^== default data subscription -1 with subscription 1 loaded; reloading the carrier config \([0-9:]+\)$' \
+  "$TEST_DIR/evidence"
+grep -Fxq "updateConfigForPhoneId(0, LOADED): Result: Parcel(00000000    '....')" "$TEST_DIR/evidence"
+# No sleep ran (each adds 5 s here); the reads themselves can cross a second.
+grep -Eq '^default data subscription 1 after the carrier config reload \(\+[0-2]s\)$' "$TEST_DIR/evidence"
+[[ "$(first_line 'service call carrier_config 5 i32 0 s16 LOADED$' "$ADB_LOG")" -gt "$(first_line 'logcat -d -b main$' "$ADB_LOG")" ]]
+[[ "$(grep -c ' service call ' "$ADB_LOG")" -eq 1 ]]
 # The retry after the build and the switch after a recovery reboot each
-# capture once more at their own fallback, and still change nothing.
+# capture once more at their own fallback, and with a default chosen they
+# change nothing.
 ANDROID_ADB_TCP_RETRY_TIMEOUT_SECONDS=1
 retry_android_adb_over_tcp_after_timeout "$TEST_DIR/adb-transport.log" >"$TEST_DIR/tcp-output"
 ANDROID_ADB_TCP_TIMEOUT_SECONDS=1
@@ -1402,8 +1442,57 @@ use_android_adb_over_tcp emulator-5554 "$TEST_DIR/adb-transport.log" >>"$TEST_DI
 unset ANDROID_ADB_TCP_RETRY_TIMEOUT_SECONDS ANDROID_ADB_TCP_TIMEOUT_SECONDS
 [[ "$(grep -Ec '^-- guest data link at fallback' "$TEST_DIR/adb-transport.log")" -eq 3 ]]
 [[ "$(grep -Fxc -- '-- ip -4 -o addr' "$TEST_DIR/adb-transport.log")" -eq 3 ]]
+[[ "$(grep -Fxc -- '-- default data subscription 1; nothing to select' "$TEST_DIR/adb-transport.log")" -eq 2 ]]
+[[ "$(grep -c ' service call ' "$ADB_LOG")" -eq 1 ]]
 ! grep -Eq '^== eth0' "$TEST_DIR/adb-transport.log" || exit 1
 ! grep -Eq ' svc |settings put| cmd ' "$ADB_LOG" || exit 1
+# A reload that does not choose a default is waited on for
+# ANDROID_DEFAULT_DATA_WAIT_SECONDS (overshot by one 5 s sleep here), then the
+# loaded subscription is set as the default, once, and read back.
+reset_adb_tcp
+ADB_RELOAD_CHOOSES_DEFAULT=0
+ANDROID_DEFAULT_DATA_WAIT_SECONDS=12
+STARTED_AT=$SECONDS
+select_android_default_data_subscription emulator-5554 >"$TEST_DIR/select" 2>&1
+# Three sleeps (15 s here), plus up to 2 s the reads themselves take.
+(( SECONDS - STARTED_AT <= 19 ))
+grep -Eq '^default data subscription -1 after the carrier config reload \(\+1[5-7]s\); setting it to 1$' "$TEST_DIR/select"
+grep -Fxq "setDefaultDataSubId(1): Result: Parcel(00000000    '....')" "$TEST_DIR/select"
+grep -Fxq 'default data subscription 1 after setDefaultDataSubId' "$TEST_DIR/select"
+[[ "$(grep -c ' service call isub ' "$ADB_LOG")" -eq 1 ]]
+[[ "$(first_line ' service call isub 31 i32 1$' "$ADB_LOG")" -gt "$(first_line ' service call carrier_config ' "$ADB_LOG")" ]]
+# A reload that never answers is cut off, and the default is still set.
+reset_adb_tcp
+ADB_HANG_ON='* service call carrier_config *'
+ANDROID_DEFAULT_DATA_WAIT_SECONDS=1
+select_android_default_data_subscription emulator-5554 >"$TEST_DIR/select" 2>&1
+grep -Fxq 'updateConfigForPhoneId(0, LOADED): no answer' "$TEST_DIR/select"
+grep -Fxq 'default data subscription 1 after setDefaultDataSubId' "$TEST_DIR/select"
+unset ADB_HANG_ON
+ANDROID_DEFAULT_DATA_WAIT_SECONDS=40
+# Nothing is reloaded or set when a default is already chosen, when no SIM
+# subscription is loaded (a radio that never came on), when the dump cannot be
+# read, or on an API level other than 35, whose transaction numbers these are.
+for select_case in \
+  'chosen|-- default data subscription 1; nothing to select' \
+  'no-sim|-- default data subscription -1 with no SIM subscription loaded (slot 0 subId -, SIM UNKNOWN); nothing to select' \
+  'not-loaded|-- default data subscription -1 with no SIM subscription loaded (slot 0 subId 1, SIM READY); nothing to select' \
+  'unreadable|-- default data subscription unreadable from dumpsys isub; nothing selected' \
+  'api-34|-- default data subscription -1 with subscription 1 loaded, but API 34 is not 35, whose transaction numbers this uses; nothing selected'; do
+  IFS='|' read -r select_name select_want <<<"$select_case"
+  reset_adb_tcp
+  case "$select_name" in
+    chosen) printf '%s\n' 1 >"$TEST_DIR/adb-default-data" ;;
+    no-sim) ADB_ISUB_SLOT=''; ADB_ISUB_SIM=UNKNOWN ;;
+    not-loaded) ADB_ISUB_SIM=READY ;;
+    unreadable) ADB_ISUB=0 ;;
+    api-34) ADB_SDK=34 ;;
+  esac
+  select_android_default_data_subscription emulator-5554 >"$TEST_DIR/select" 2>&1
+  [[ "$(<"$TEST_DIR/select")" == "$select_want" ]]
+  ! grep -q ' service call ' "$ADB_LOG" || exit 1
+done
+unset select_case select_name select_want
 # A capture whose queries fail still ends and returns 0; what failed is logged.
 reset_adb_tcp
 ADB_ISUB=0
