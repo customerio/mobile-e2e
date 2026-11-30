@@ -38,11 +38,13 @@ name: Geofence — outside → inside → backend transition
 - tapOn:
     id: "first_name_input"
 - inputText: "Maestro Geofence Tester"
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "email_input"
 - inputText: ${output.email}
-- hideKeyboard
+- runFlow:
+    file: shared/dismiss_keyboard.yaml
 - tapOn:
     id: "login_button"
 

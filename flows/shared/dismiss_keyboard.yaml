@@ -1,0 +1,24 @@
+appId: ${APP_ID}
+name: Dismiss keyboard
+---
+# Dismiss the soft keyboard after typing into a sample-app text field.
+#
+# iOS: tap the empty band under the screen title. Both iOS sample screens the
+# callers type on (login, custom event) end editing on a background tap, and
+# 50%,25% lands between the title and the first field on each. Maestro's iOS
+# hideKeyboard swipes, then polls the view hierarchy, which has taken 5-37s per
+# call, and a driver restart during one of those polls has failed a run.
+#
+# Android: keep the native keyboard command; Gboard needs it before the
+# custom-event form can scroll to its submit button.
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - tapOn:
+          point: "50%,25%"
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - hideKeyboard
