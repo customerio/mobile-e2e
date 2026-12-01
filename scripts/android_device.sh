@@ -396,6 +396,35 @@ android_default_data_subscription() {
 # floor can take the last one a little past it) and no sleep runs past it.
 ANDROID_DEFAULT_DATA_WAIT_SECONDS=40
 
+# The builds (ro.build.id, space-separated) whose transaction numbers for the
+# two calls below were checked: ICarrierConfigLoader.updateConfigForPhoneId is
+# 5 and ISub.setDefaultDataSubId is 31, and both answered and took effect on
+# CI. Hidden interfaces can renumber between builds of one API level, so any
+# other build only logs. AE3A.240806.043 is the CI image,
+# system-images;android-35;google_apis;x86_64 revision 9. Add a build only
+# after checking both numbers against that build's two AIDL files.
+ANDROID_DEFAULT_DATA_VERIFIED_BUILDS="AE3A.240806.043"
+
+# The select runs at every pipe fallback, up to three per run: the first
+# switch, the retry after the build and the switch after the recovery reboot.
+# Once it has reloaded the config (and maybe set the default), a later fallback
+# on the same boot only reads the default once and logs it. The recovery
+# reboot starts telephony again and can miss the default the same way, so it
+# reopens the select, once per run. Every caller runs in the e2e main shell,
+# not a subshell, so these flags last the whole run.
+android_default_data_tried=""
+android_default_data_reopened=""
+
+# Called after the recovery reboot: one more select for the fresh boot, if the
+# select already ran and no earlier reboot reopened it.
+android_default_data_after_reboot() {
+  if [[ -n "$android_default_data_tried" && -z "$android_default_data_reopened" ]]; then
+    android_default_data_tried=""
+    android_default_data_reopened=1
+  fi
+  return 0
+}
+
 # A boot can load the SIM and still never choose a default data subscription,
 # and with none, no data call comes up and eth0 stays down. For a single SIM,
 # telephony (MultiSimSettingController) chooses it only once the carrier config
@@ -411,13 +440,20 @@ ANDROID_DEFAULT_DATA_WAIT_SECONDS=40
 # those listeners) and waits up to ANDROID_DEFAULT_DATA_WAIT_SECONDS for the
 # default to be chosen; if it still is not, it sets it to that subscription
 # (ISub.setDefaultDataSubId). The shell holds MODIFY_PHONE_STATE, which both
-# need. `service call` takes transaction numbers; 5 and 31 are those two
-# methods, verified for API 35, so another API level only logs. The data call
-# then comes up in its own time, and the retry after the build dials again.
-# Every step is logged and nothing here can fail the switch. With no
-# subscription loaded (a radio that never came on) it only says so.
+# need. `service call` takes transaction numbers, so it runs only on a build
+# in ANDROID_DEFAULT_DATA_VERIFIED_BUILDS. The data call then comes up in its
+# own time, and the retry after the build dials again. Every step is logged
+# and nothing here can fail the switch. With no subscription loaded (a radio
+# that never came on) it only says so. At worst one select takes about 98 s
+# (five adb calls of up to 11 s each and the 43 s wait), and a later one on
+# the same boot 11 s.
 select_android_default_data_subscription() {
-  local serial="$1" state default sub sim sdk out started deadline left
+  local serial="$1" state default sub sim build out started deadline left
+  if [[ -n "$android_default_data_tried" ]]; then
+    read -r default _ <<<"$(android_default_data_subscription "$serial")"
+    printf -- '-- default data selection already tried this run (default %s)\n' "${default:-unreadable}"
+    return 0
+  fi
   state=$(android_default_data_subscription "$serial")
   read -r default sub sim <<<"$state"
   if [[ -z "$state" ]]; then
@@ -431,12 +467,14 @@ select_android_default_data_subscription() {
       "$sub" "$sim"
     return 0
   fi
-  sdk=$(android_run_until $((SECONDS + 10)) adb -s "$serial" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r' || true)
-  if [[ "$sdk" != 35 ]]; then
-    printf -- '-- default data subscription -1 with subscription %s loaded, but API %s is not 35, whose transaction numbers this uses; nothing selected\n' \
-      "$sub" "${sdk:-unknown}"
+  build=$(android_run_until $((SECONDS + 10)) adb -s "$serial" shell getprop ro.build.id 2>/dev/null | tr -d '\r' || true)
+  if ! [[ "$build" =~ ^[A-Za-z0-9._-]+$ && " $ANDROID_DEFAULT_DATA_VERIFIED_BUILDS " == *" $build "* ]]; then
+    [[ -n "$build" ]] || build=unknown
+    printf -- '-- default data selection skipped: build %s not verified (verified: %s)\n' \
+      "${build//$'\n'/ }" "${ANDROID_DEFAULT_DATA_VERIFIED_BUILDS:-none}"
     return 0
   fi
+  android_default_data_tried=1
   printf -- '== default data subscription -1 with subscription %s loaded; reloading the carrier config (%s)\n' \
     "$sub" "$(date -u +%H:%M:%S)"
   out=$(android_run_until $((SECONDS + 10)) adb -s "$serial" shell service call carrier_config 5 i32 0 s16 LOADED 2>&1 | tr -d '\r' || true)
@@ -934,6 +972,8 @@ run_android_transport_recovery_once() {
     capture_android_transport_diagnostics "$artifact_dir" "$emulator_serial" "after failed restart"
     return "$initial_result"
   fi
+  # The fresh boot may need the default data subscription selected again.
+  android_default_data_after_reboot
   if [[ "$emulator_serial" != "$device_id" ]]; then
     use_android_adb_over_tcp "$emulator_serial" "$artifact_dir/adb-transport.log"
     device_id="$ANDROID_ADB_SERIAL"
