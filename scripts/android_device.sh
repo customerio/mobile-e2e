@@ -266,7 +266,8 @@ android_guest_link_state() {
 # time left (android_run_until's 2 s floor can take the last one a few seconds
 # past it). Once the deadline has passed, or after the first query that is cut
 # off (adb is then not answering), the queries left are skipped and named in
-# one line.
+# one line. A cut-off query also sets android_capture_timed_out, so what runs
+# after the capture can skip adb as well.
 ANDROID_DATA_LINK_CAPTURE_SECONDS=30
 
 # One query of that capture: a name for the log, its own limit in seconds, then
@@ -291,6 +292,7 @@ android_capture_query() {
     [[ -z "$android_capture_output" ]] || android_capture_output+=$'\n'
     android_capture_output+="(gave up after ${seconds}s)"
     android_capture_stop="$name timed out after ${seconds}s, capture stopped"
+    android_capture_timed_out=1
   fi
   return 0
 }
@@ -310,6 +312,7 @@ capture_android_data_link_evidence() {
   local serial="$1" setting radio="" main=""
   android_capture_deadline=$((SECONDS + ANDROID_DATA_LINK_CAPTURE_SECONDS))
   android_capture_stop=""
+  android_capture_timed_out=""
   android_capture_skipped=""
   if android_capture_query 'ip -o link' 10 adb -s "$serial" shell ip -o link; then
     printf -- '-- ip -o link\n%s\n' "$android_capture_output"
@@ -362,6 +365,139 @@ capture_android_data_link_evidence() {
     printf -- '-- %s; skipped: %s\n' "$android_capture_stop" \
       "${android_capture_skipped:-nothing}"
   fi
+  return 0
+}
+
+# The default data subscription, SIM slot 0's subscription and that slot's SIM
+# state, from one `dumpsys isub`: "<default> <subId or -> <state or ->", or
+# nothing when the dump has no defaultDataSubId line. The read gets 10 s, or
+# less when an optional deadline (an absolute $SECONDS value) comes sooner.
+android_default_data_subscription() {
+  local limit=$((SECONDS + 10)) dump
+  [[ -z "${2:-}" ]] || (( $2 >= limit )) || limit=$2
+  dump=$(android_run_until "$limit" adb -s "$1" shell dumpsys isub 2>/dev/null | tr -d '\r' || true)
+  awk '
+    def == "" && /^[[:space:]]*defaultDataSubId=-?[0-9]+[[:space:]]*$/ {
+      def = $0; sub(/^[[:space:]]*defaultDataSubId=/, "", def); sub(/[[:space:]]*$/, "", def)
+    }
+    slot == "" && /Logical SIM slot 0: subId=[0-9]/ {
+      slot = $0; sub(/.*Logical SIM slot 0: subId=/, "", slot); sub(/[^0-9].*$/, "", slot)
+    }
+    sim == "" && /^[[:space:]]*mSimState\[0\]=[A-Z_]+/ {
+      sim = $0; sub(/.*mSimState\[0\]=/, "", sim); sub(/[^A-Z_].*$/, "", sim)
+    }
+    END { if (def != "") print def, (slot == "" ? "-" : slot), (sim == "" ? "-" : sim) }
+  ' <<<"$dump"
+}
+
+# How long the fallback waits for telephony to choose a default data
+# subscription after the carrier config reload below, before it sets one. It
+# is a deadline: each read gets at most the time left (android_run_until's 2 s
+# floor can take the last one a little past it) and no sleep runs past it.
+ANDROID_DEFAULT_DATA_WAIT_SECONDS=40
+
+# The builds (ro.build.id, space-separated) whose transaction numbers for the
+# two calls below were checked: ICarrierConfigLoader.updateConfigForPhoneId is
+# 5 and ISub.setDefaultDataSubId is 31, and both answered and took effect on
+# CI. Hidden interfaces can renumber between builds of one API level, so any
+# other build only logs. AE3A.240806.043 is the CI image,
+# system-images;android-35;google_apis;x86_64 revision 9. Add a build only
+# after checking both numbers against that build's two AIDL files.
+ANDROID_DEFAULT_DATA_VERIFIED_BUILDS="AE3A.240806.043"
+
+# The select runs at every pipe fallback, up to three per run: the first
+# switch, the retry after the build and the switch after the recovery reboot.
+# Once it has reloaded the config (and maybe set the default), a later fallback
+# on the same boot only reads the default once and logs it. The recovery
+# reboot starts telephony again and can miss the default the same way, so it
+# reopens the select, once per run. Every caller runs in the e2e main shell,
+# not a subshell, so these flags last the whole run.
+android_default_data_tried=""
+android_default_data_reopened=""
+
+# Called after the recovery reboot: one more select for the fresh boot, if the
+# select already ran and no earlier reboot reopened it.
+android_default_data_after_reboot() {
+  if [[ -n "$android_default_data_tried" && -z "$android_default_data_reopened" ]]; then
+    android_default_data_tried=""
+    android_default_data_reopened=1
+  fi
+  return 0
+}
+
+# A boot can load the SIM and still never choose a default data subscription,
+# and with none, no data call comes up and eth0 stays down. For a single SIM,
+# telephony (MultiSimSettingController) chooses it only once the carrier config
+# for the loaded SIM has reached its listeners, and data setup waits on that
+# config too (DATA_CONFIG_NOT_READY). On the CI boots where TCP never answered,
+# `dumpsys isub` showed subscription 1 loaded in slot 0 with the default data,
+# voice and SMS subscriptions all -1, the radio log had no carrier config change
+# after SIM_LOADED, PhoneSwitcher skipped the data modem switch ("invalid
+# phoneId=-1") and data setup was refused with DEFAULT_DATA_UNSELECTED. So at
+# the pipe fallback, when the default is -1 and a subscription is loaded, this
+# asks the carrier config loader to load the SIM's config again
+# (ICarrierConfigLoader.updateConfigForPhoneId(0, "LOADED"), which notifies
+# those listeners) and waits up to ANDROID_DEFAULT_DATA_WAIT_SECONDS for the
+# default to be chosen; if it still is not, it sets it to that subscription
+# (ISub.setDefaultDataSubId). The shell holds MODIFY_PHONE_STATE, which both
+# need. `service call` takes transaction numbers, so it runs only on a build
+# in ANDROID_DEFAULT_DATA_VERIFIED_BUILDS. The data call then comes up in its
+# own time, and the retry after the build dials again. Every step is logged
+# and nothing here can fail the switch. With no subscription loaded (a radio
+# that never came on) it only says so. At worst one select takes about 98 s
+# (five adb calls of up to 11 s each and the 43 s wait), and a later one on
+# the same boot 11 s.
+select_android_default_data_subscription() {
+  local serial="$1" state default sub sim build out started deadline left
+  if [[ -n "$android_default_data_tried" ]]; then
+    read -r default _ <<<"$(android_default_data_subscription "$serial")"
+    printf -- '-- default data selection already tried this run (default %s)\n' "${default:-unreadable}"
+    return 0
+  fi
+  state=$(android_default_data_subscription "$serial")
+  read -r default sub sim <<<"$state"
+  if [[ -z "$state" ]]; then
+    printf -- '-- default data subscription unreadable from dumpsys isub; nothing selected\n'
+    return 0
+  elif [[ "$default" != -1 ]]; then
+    printf -- '-- default data subscription %s; nothing to select\n' "$default"
+    return 0
+  elif ! [[ "$sub" =~ ^[1-9][0-9]*$ && "$sim" == LOADED ]]; then
+    printf -- '-- default data subscription -1 with no SIM subscription loaded (slot 0 subId %s, SIM %s); nothing to select\n' \
+      "$sub" "$sim"
+    return 0
+  fi
+  build=$(android_run_until $((SECONDS + 10)) adb -s "$serial" shell getprop ro.build.id 2>/dev/null | tr -d '\r' || true)
+  if ! [[ "$build" =~ ^[A-Za-z0-9._-]+$ && " $ANDROID_DEFAULT_DATA_VERIFIED_BUILDS " == *" $build "* ]]; then
+    [[ -n "$build" ]] || build=unknown
+    printf -- '-- default data selection skipped: build %s not verified (verified: %s)\n' \
+      "${build//$'\n'/ }" "${ANDROID_DEFAULT_DATA_VERIFIED_BUILDS:-none}"
+    return 0
+  fi
+  android_default_data_tried=1
+  printf -- '== default data subscription -1 with subscription %s loaded; reloading the carrier config (%s)\n' \
+    "$sub" "$(date -u +%H:%M:%S)"
+  out=$(android_run_until $((SECONDS + 10)) adb -s "$serial" shell service call carrier_config 5 i32 0 s16 LOADED 2>&1 | tr -d '\r' || true)
+  printf 'updateConfigForPhoneId(0, LOADED): %s\n' "${out:-no answer}"
+  started=$SECONDS
+  deadline=$((SECONDS + ANDROID_DEFAULT_DATA_WAIT_SECONDS))
+  while true; do
+    read -r default _ <<<"$(android_default_data_subscription "$serial" "$deadline")"
+    if [[ -n "$default" && "$default" != -1 ]]; then
+      printf 'default data subscription %s after the carrier config reload (+%ss)\n' \
+        "$default" $((SECONDS - started))
+      return 0
+    fi
+    left=$((deadline - SECONDS))
+    (( left > 0 )) || break
+    sleep $(( left < 5 ? left : 5 ))
+  done
+  printf 'default data subscription %s after the carrier config reload (+%ss); setting it to %s\n' \
+    "${default:-unreadable}" $((SECONDS - started)) "$sub"
+  out=$(android_run_until $((SECONDS + 10)) adb -s "$serial" shell service call isub 31 i32 "$sub" 2>&1 | tr -d '\r' || true)
+  printf 'setDefaultDataSubId(%s): %s\n' "$sub" "${out:-no answer}"
+  read -r default _ <<<"$(android_default_data_subscription "$serial")"
+  printf 'default data subscription %s after setDefaultDataSubId\n' "${default:-unreadable}"
   return 0
 }
 
@@ -422,7 +558,8 @@ use_android_adb_over_tcp() {
     # active. On some boots none comes up, and `adb connect` then sits offline
     # while the pipe works. eth0 is read once and logged, and nothing waits for
     # it: a healthy boot's data call is often only late. The capture at the
-    # pipe fallback is what explains a bad boot.
+    # pipe fallback explains a bad boot, and a boot that never chose a default
+    # data subscription gets one there.
     printf 'eth0 %s\n' "$(android_guest_link_state "$emulator_serial")"
   } >>"$log" 2>&1
   # Every adb call is cut off at the deadline, but each still gets a 2 s floor,
@@ -511,6 +648,13 @@ use_android_adb_over_tcp() {
         android_run_until $((SECONDS + 5)) adb disconnect "$tcp_serial" 2>&1 || true
         printf -- '-- guest data link at fallback (%s)\n' "$(date -u +%H:%M:%S)"
         capture_android_data_link_evidence "$emulator_serial"
+        # A query the capture had to cut off means adb is not answering, and
+        # the select would only spend its reads on it.
+        if [[ -n "$android_capture_timed_out" ]]; then
+          printf -- '-- adb stopped answering during the capture; default data subscription not checked\n'
+        else
+          select_android_default_data_subscription "$emulator_serial"
+        fi
       } >>"$log" 2>&1
       ANDROID_ADB_TCP_SWITCH=timeout
       printf '::warning::adb transport: emulator pipe (%s); adbd did not answer on %s within %ss\n' \
@@ -828,6 +972,8 @@ run_android_transport_recovery_once() {
     capture_android_transport_diagnostics "$artifact_dir" "$emulator_serial" "after failed restart"
     return "$initial_result"
   fi
+  # The fresh boot may need the default data subscription selected again.
+  android_default_data_after_reboot
   if [[ "$emulator_serial" != "$device_id" ]]; then
     use_android_adb_over_tcp "$emulator_serial" "$artifact_dir/adb-transport.log"
     device_id="$ANDROID_ADB_SERIAL"
