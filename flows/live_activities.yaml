@@ -183,11 +183,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
     start: "50%,92%"
     end: "50%,20%"
     duration: 600
-- launchApp:
-    stopApp: false
-- extendedWaitUntil:
-    visible: "Live Activities"
-    timeout: 30000
+- runFlow:
+    file: shared/return_to_live_activities.yaml
 - scrollUntilVisible:
     element:
       id: "live_activity_end_all"
@@ -356,11 +353,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
     start: "50%,92%"
     end: "50%,20%"
     duration: 600
-- launchApp:
-    stopApp: false
-- extendedWaitUntil:
-    visible: "Live Activities"
-    timeout: 30000
+- runFlow:
+    file: shared/return_to_live_activities.yaml
 - takeScreenshot: artifacts/live_activities_04_local_app_return
 - scrollUntilVisible:
     element:
@@ -462,11 +456,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
     start: "50%,92%"
     end: "50%,20%"
     duration: 600
-- launchApp:
-    stopApp: false
-- extendedWaitUntil:
-    visible: "Live Activities"
-    timeout: 30000
+- runFlow:
+    file: shared/return_to_live_activities.yaml
 
 # --- Additional registered-template visual acceptance ---
 # These reuse the same black-box path as Segments and explicitly prove that an
@@ -617,13 +608,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
       - waitForAnimationToEnd:
           timeout: 2000
       - takeScreenshot: artifacts/live_activities_07_remote_system_surface
-      - launchApp:
-          stopApp: false
       - runFlow:
-          when:
-            visible: "Continue"
-          commands:
-            - tapOn: "Continue"
+          file: shared/return_to_live_activities.yaml
 
       # Backend end and final rendered content.
       - runScript:
