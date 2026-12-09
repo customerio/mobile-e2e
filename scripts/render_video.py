@@ -374,8 +374,8 @@ def main():
         total_w = dw + panel_w
         total_h = dh
         # At the panel's own rate, a device frame between two ticks makes
-        # hstack emit an extra frame, and output-side -r then moves some panel
-        # changes a tick early, so put device frames on the tick grid first.
+        # hstack emit an extra frame, and output-side -r then puts some panel
+        # changes a tick off, so put device frames on the tick grid first.
         # At higher rates -r moves a frame by at most one output frame, and
         # conforming would drop brief frames of a screen recording.
         conform = f"fps={args.output_fps}," if args.output_fps <= FPS else ""
