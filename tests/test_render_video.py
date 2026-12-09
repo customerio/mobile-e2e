@@ -32,15 +32,34 @@ def command(kind, body, at_ms, duration_ms, status="COMPLETED"):
 
 @unittest.skipUnless(HAS_PILLOW and HAS_FFMPEG, "Pillow and ffmpeg are required to render annotated video")
 class RenderVideoTests(unittest.TestCase):
-    def render(self, directory, *extra_args):
-        # Like iOS device.mp4: a screenshot every two seconds.
+    def screenshots_video(self, directory):
+        # Like iOS device.mp4: a screenshot every 20/7 s (about 2.9 s), each
+        # one after the first landing between panel ticks.
         device = directory / "device.mp4"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
-             "-i", f"testsrc=size={DEVICE_W}x{DEVICE_H}:rate=1/2:duration={DEVICE_SECONDS}",
+             "-i", f"testsrc=size={DEVICE_W}x{DEVICE_H}:rate=7/20:duration={DEVICE_SECONDS}",
              "-pix_fmt", "yuv420p", str(device)],
             check=True,
         )
+        return device
+
+    def screen_recording(self, directory):
+        # Like Android device.mp4: a frame only when the screen changes. Blue,
+        # then red for 10 ms from 1.005 s, then blue, then green from 2 s.
+        device = directory / "device.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+             "-i", f"color=blue:size={DEVICE_W}x{DEVICE_H}:rate=1000:duration=2.1",
+             "-vf", "drawbox=c=red:t=fill:enable='between(t,1.005,1.0149)',"
+                    "drawbox=c=green:t=fill:enable='gte(t,2)',"
+                    "mpdecimate=hi=1:lo=1:frac=0",
+             "-fps_mode", "vfr", "-pix_fmt", "yuv420p", str(device)],
+            check=True,
+        )
+        return device
+
+    def render(self, directory, device, *extra_args):
         commands = [
             command("tapOnElement", {"selector": {"textRegex": "Login"}}, 1_020, 100),
             command("inputTextCommand", {"text": "hello"}, 2_000, 4_000),
@@ -80,18 +99,33 @@ class RenderVideoTests(unittest.TestCase):
 
     def test_each_frame_shows_the_panel_for_its_tick(self):
         with tempfile.TemporaryDirectory() as directory:
-            video, steps, sink = self.render(Path(directory), "--output-fps", "10")
+            directory = Path(directory)
+            video, steps, sink = self.render(directory, self.screenshots_video(directory), "--output-fps", "10")
             frames = self.decoded_panels(video)
 
         ticks = DEVICE_SECONDS * render_video.FPS + 1
         self.assertEqual(len(frames), ticks)
         states = [render_video.panel_state(k / render_video.FPS, steps, sink) for k in range(ticks)]
-        # The fixture covers a step inside a single tick, a backend result
-        # appearing and going stale, and the clock's second turning.
         self.assertEqual([s.second for s in states], [k // render_video.FPS for k in range(ticks)])
-        self.assertIn(0, [s.current_idx for s in states])
-        self.assertEqual([s.sink_idx for s in states].count(0), 12 * render_video.FPS + 1)
-        self.assertEqual(states[-1].sink_idx, -1)
+        # (second, current step, running, backend result) at the fixture's
+        # known times: the 100 ms tap inside one tick, the input step, the
+        # failed tap, and the backend result arriving at 3 s and going stale
+        # 12 s later.
+        expected_states = {
+            10: (1, -1, False, -1),
+            11: (1, 0, True, -1),
+            12: (1, 0, False, -1),
+            20: (2, 1, True, -1),
+            29: (2, 1, True, -1),
+            30: (3, 1, True, 0),
+            60: (6, 1, False, 0),
+            65: (6, 2, True, 0),
+            70: (7, 2, False, 0),
+            150: (15, 2, False, 0),
+            151: (15, 2, False, -1),
+            200: (20, 2, False, -1),
+        }
+        self.assertEqual({k: tuple(states[k]) for k in expected_states}, expected_states)
 
         fonts = [render_video.pick_font(size) for size in (24, 18, 14, 16)]
         panels = {}
@@ -114,21 +148,32 @@ class RenderVideoTests(unittest.TestCase):
                     continue
                 own, other = expected(states[k]), expected(states[j])
                 box = ImageChops.difference(own, other).getbbox()
+                self.assertIsNotNone(box, f"ticks {k} and {j} draw the same panel")
                 self.assertLess(
                     2 * error(frame, own, box), error(frame, other, box),
                     f"frame {k} looks like tick {j}",
                 )
 
-    def test_output_defaults_to_30_fps(self):
+    def test_default_rate_is_30_fps_and_keeps_brief_screen_frames(self):
         with tempfile.TemporaryDirectory() as directory:
-            video, _, _ = self.render(Path(directory))
+            directory = Path(directory)
+            video, _, _ = self.render(directory, self.screen_recording(directory))
             rate = subprocess.run(
                 ["ffprobe", "-v", "error", "-select_streams", "v:0",
                  "-show_entries", "stream=avg_frame_rate", "-of", "csv=p=0", str(video)],
                 capture_output=True, text=True, check=True,
             ).stdout.strip()
+            # One pixel from the middle of the device side of each frame.
+            pixels = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(video),
+                 "-vf", f"format=rgb24,crop=1:1:{DEVICE_W // 2}:{DEVICE_H // 2}",
+                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                capture_output=True, check=True,
+            ).stdout
 
         self.assertEqual(rate, "30/1")
+        red = [r > 180 and g < 80 and b < 80 for r, g, b in zip(pixels[0::3], pixels[1::3], pixels[2::3])]
+        self.assertIn(True, red, "the 10 ms red screen is missing")
 
 
 if __name__ == "__main__":

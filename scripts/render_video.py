@@ -373,16 +373,19 @@ def main():
         overlay_pattern = str(td_p / "p_%05d.png")
         total_w = dw + panel_w
         total_h = dh
+        # At the panel's own rate, a device frame between two ticks makes
+        # hstack emit an extra frame, and output-side -r then moves some panel
+        # changes a tick early, so put device frames on the tick grid first.
+        # At higher rates -r moves a frame by at most one output frame, and
+        # conforming would drop brief frames of a screen recording.
+        conform = f"fps={args.output_fps}," if args.output_fps <= FPS else ""
 
         cmd = [
             "ffmpeg", "-y",
             "-r", str(FPS), "-i", overlay_pattern,
             "-i", args.device,
             "-filter_complex",
-            # Put device frames on the output's frame grid first. Otherwise
-            # hstack also emits frames between panel ticks, and output-side
-            # -r then moves some panel changes a tick early.
-            f"[1:v]fps={args.output_fps},scale={dw}:{dh},setsar=1[dev];"
+            f"[1:v]{conform}scale={dw}:{dh},setsar=1[dev];"
             f"[0:v]scale={panel_w}:{panel_h},setsar=1[pan];"
             f"[dev][pan]hstack=inputs=2[v]",
             "-map", "[v]",
