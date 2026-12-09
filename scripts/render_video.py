@@ -12,11 +12,13 @@ Usage:
         --device <out>/device.mp4 \
         --rec-started-ms <epoch_ms> \
         --sink <out>/sink.jsonl \
-        --out <out>/annotated.mp4
+        --out <out>/annotated.mp4 \
+        [--output-fps 10]
 
-We generate one PNG overlay per frame step (low fps) and use ffmpeg to
-composite: pad the device video, paste the overlay on the right side.
-PIL renders the overlays because drawtext+long labels in ffmpeg is painful.
+The panel is a PNG sequence at FPS. A PNG is drawn only when what the panel
+shows changes; unchanged ticks are hard links to the last drawn one. ffmpeg
+composites the sequence beside the device video. PIL renders the panels
+because drawtext+long labels in ffmpeg is painful.
 """
 import argparse
 import json
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -147,8 +150,50 @@ def pick_font(size: int):
     return ImageFont.load_default()
 
 
+class PanelState(NamedTuple):
+    """Everything the panel draws. The panel is drawn from this alone, so two
+    ticks with equal states show identical images."""
+    # The clock shows whole seconds: the device frames beside it arrive
+    # seconds apart, and a finer clock would need a new image every tick.
+    second: int
+    current_idx: int
+    current_running: bool
+    sink_idx: int  # backend result shown, or -1 for none
+
+
+def panel_state(t_s: float, steps: list[dict], sink_events: list[dict]) -> PanelState:
+    # Find current step: first where start_s <= t <= end_s; if none, latest before t.
+    current_idx = -1
+    for i, s in enumerate(steps):
+        if s["start_s"] <= t_s <= s["end_s"]:
+            current_idx = i
+            break
+    if current_idx < 0:
+        for i, s in enumerate(steps):
+            if s["start_s"] <= t_s:
+                current_idx = i
+    current_running = (
+        current_idx >= 0
+        and (steps[current_idx]["status"] == "RUNNING" or steps[current_idx]["end_s"] > t_s)
+    )
+
+    # Backend panel: the latest sink event that has arrived by now, shown
+    # while it is within the last 12s (fresh).
+    latest = -1
+    for i, ev in enumerate(sink_events):
+        if ev.get("kind") != "assert_message":
+            continue
+        if ev.get("_t", 1e9) > t_s:
+            continue
+        if latest < 0 or ev["_t"] > sink_events[latest]["_t"]:
+            latest = i
+    sink_idx = latest if latest >= 0 and t_s - sink_events[latest]["_t"] <= 12 else -1
+
+    return PanelState(int(t_s), current_idx, current_running, sink_idx)
+
+
 def render_panel_frame(
-    t_s: float,
+    state: PanelState,
     steps: list[dict],
     sink_events: list[dict],
     title: str,
@@ -165,18 +210,9 @@ def render_panel_frame(
     # Header.
     d.rectangle([(0, 0), (w, 70)], fill=(26, 32, 44))
     d.text((20, 16), f"Maestro E2E \u2014 {title}", font=f_h1, fill=(255, 255, 255))
-    d.text((20, 44), f"t = {t_s:5.1f}s", font=f_small, fill=(160, 174, 192))
+    d.text((20, 44), f"t = {state.second:4d}s", font=f_small, fill=(160, 174, 192))
 
-    # Find current step: first where start_s <= t <= end_s; if none, latest before t.
-    current_idx = -1
-    for i, s in enumerate(steps):
-        if s["start_s"] <= t_s <= s["end_s"]:
-            current_idx = i
-            break
-    if current_idx < 0:
-        for i, s in enumerate(steps):
-            if s["start_s"] <= t_s:
-                current_idx = i
+    current_idx = state.current_idx
 
     # Progress bar
     total = len(steps)
@@ -202,7 +238,7 @@ def render_panel_frame(
         is_past = i < current_idx
         status = s["status"]
         if is_current:
-            bg = (255, 250, 205) if status == "RUNNING" or s["end_s"] > t_s else (
+            bg = (255, 250, 205) if state.current_running else (
                 (230, 255, 240) if status == "COMPLETED" else (255, 245, 245)
             )
             d.rectangle([(10, y - 2), (w - 10, y + row_h - 4)], fill=bg, outline=(203, 213, 224))
@@ -224,17 +260,9 @@ def render_panel_frame(
         label = f"{verb}  {detail}" if detail else verb
         d.text((60, y + 4), label, font=f_body, fill=(26, 32, 44) if is_current or is_past else (113, 128, 150))
 
-    # Backend panel: show the latest sink event that has arrived by now.
-    latest = None
-    for ev in sink_events:
-        if ev.get("kind") != "assert_message":
-            continue
-        if ev.get("_t", 1e9) > t_s:
-            continue
-        if latest is None or ev["_t"] > latest["_t"]:
-            latest = ev
-    # Only show if the latest event is within the last 12s (fresh).
-    if latest and t_s - latest["_t"] <= 12:
+    # Backend panel.
+    if state.sink_idx >= 0:
+        latest = sink_events[state.sink_idx]
         panel_top = h - 260
         is_match = latest.get("result") == "match"
         bg = (230, 255, 240) if is_match else (255, 245, 245)
@@ -267,6 +295,11 @@ def main():
     ap.add_argument("--sink", default=None)
     ap.add_argument("--title", default="SDK flow")
     ap.add_argument("--out", required=True)
+    ap.add_argument(
+        "--output-fps", type=int, default=30,
+        help="Frame rate of annotated.mp4. A device video of sparse screenshots "
+             "gains nothing above the panel's own rate (%d)." % FPS,
+    )
     args = ap.parse_args()
 
     commands_path = Path(args.commands)
@@ -315,34 +348,48 @@ def main():
     f_small = pick_font(14)
     f_mono = pick_font(16)
 
-    # Render overlay frames at FPS to a tmp dir.
+    # Render overlay frames at FPS to a tmp dir. The panel changes only when
+    # a step starts or ends, a backend result appears or expires, or the
+    # clock's second turns, so most ticks link to the previous tick's PNG.
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         frame_count = int(duration * FPS) + 1
+        drawn_state = drawn_path = None
         for f in range(frame_count):
-            t_s = f / FPS
+            state = panel_state(f / FPS, steps, sink_events)
+            path = td_p / f"p_{f:05d}.png"
+            if state == drawn_state:
+                os.link(drawn_path, path)
+                continue
             img = render_panel_frame(
-                t_s, steps, sink_events, args.title,
+                state, steps, sink_events, args.title,
                 panel_w, panel_h, f_h1, f_body, f_small, f_mono,
             )
-            img.save(td_p / f"p_{f:05d}.png")
+            img.save(path)
+            drawn_state, drawn_path = state, path
 
         # Build the final video: hstack device + panel sequence.
         # Panel frames are a constant-FPS sequence.
         overlay_pattern = str(td_p / "p_%05d.png")
         total_w = dw + panel_w
         total_h = dh
+        # At the panel's own rate, a device frame between two ticks makes
+        # hstack emit an extra frame, and output-side -r then puts some panel
+        # changes a tick off, so put device frames on the tick grid first.
+        # At higher rates -r moves a frame by at most one output frame, and
+        # conforming would drop brief frames of a screen recording.
+        conform = f"fps={args.output_fps}," if args.output_fps <= FPS else ""
 
         cmd = [
             "ffmpeg", "-y",
             "-r", str(FPS), "-i", overlay_pattern,
             "-i", args.device,
             "-filter_complex",
-            f"[1:v]scale={dw}:{dh},setsar=1[dev];"
+            f"[1:v]{conform}scale={dw}:{dh},setsar=1[dev];"
             f"[0:v]scale={panel_w}:{panel_h},setsar=1[pan];"
             f"[dev][pan]hstack=inputs=2[v]",
             "-map", "[v]",
-            "-r", "30",
+            "-r", str(args.output_fps),
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-pix_fmt", "yuv420p",
             args.out,

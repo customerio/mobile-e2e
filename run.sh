@@ -443,6 +443,13 @@ if [[ -f "$OUT_DIR/device.mp4" ]]; then
         -name commands.json -print -quit 2>/dev/null || true)
     fi
   fi
+  # Android's screen recording keeps the renderer's 30 fps for its motion.
+  # iOS frames are screenshots seconds apart on CI, so 30 fps would only
+  # repeat them and stretch the post-flow render by minutes.
+  ANNOTATED_FPS=30
+  if [[ "$PLATFORM" == iOS ]]; then
+    ANNOTATED_FPS=10
+  fi
   if [[ -n "$COMMANDS_JSON" ]]; then
     python3 "$HARNESS_DIR/scripts/render_video.py" \
       --commands "$COMMANDS_JSON" \
@@ -451,6 +458,7 @@ if [[ -f "$OUT_DIR/device.mp4" ]]; then
       --sink "$SINK_LOG" \
       --title "$FLOW_NAME" \
       --out "$OUT_DIR/annotated.mp4" \
+      --output-fps "$ANNOTATED_FPS" \
       || echo "warn: annotated video render failed"
   else
     echo "warn: annotated video render skipped; no Maestro commands JSON found"
