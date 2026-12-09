@@ -1,0 +1,46 @@
+appId: ${APP_ID}
+name: Return to Live Activities
+---
+# Bring the iOS sample app back to its Live Activities screen after the flow
+# left it for the Lock Screen or the Home Screen.
+#
+# iOS can end a backgrounded app at any time, and the app then relaunches on
+# its dashboard. The iOS 27 Simulator does this during the Lock Screen steps:
+# it suspends the app while the app holds a background task, then ends it if
+# the task is still open when its time runs out. So open Live Activities again
+# when the dashboard is showing. `./e2e` prints each termination iOS logged.
+- launchApp:
+    stopApp: false
+- runFlow:
+    when:
+      visible: "Continue"
+    commands:
+      - tapOn: "Continue"
+# Any Live Activities control means the screen is still open. The dashboard's
+# first button means the app relaunched. Maestro matches `id` as a regex.
+- extendedWaitUntil:
+    visible:
+      id: "custom_event_button|live_activity_.*"
+    timeout: 30000
+- runFlow:
+    when:
+      visible:
+        id: "custom_event_button"
+    commands:
+      - scrollUntilVisible:
+          element:
+            id: "live_activities_button"
+          direction: DOWN
+          timeout: 15000
+          centerElement: false
+      - tapOn:
+          id: "live_activities_button"
+      - runFlow:
+          when:
+            visible: "Continue"
+          commands:
+            - tapOn: "Continue"
+      - extendedWaitUntil:
+          visible:
+            id: "live_activity_system_status"
+          timeout: 30000

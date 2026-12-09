@@ -764,6 +764,11 @@ run_e2e() {
     set -e
   fi
   collect_device_logs
+  if [[ "$PLATFORM" == "ios" ]]; then
+    # A flow can recover when iOS ends the app, so report it rather than fail.
+    python3 "$HARNESS_DIR/scripts/e2e_diagnostics.py" app-terminations \
+      "$ARTIFACT_DIR/device.log" "$APP_ID" || true
+  fi
   if ! python3 "$HARNESS_DIR/scripts/redact_artifacts.py" "$ARTIFACT_DIR" ||
      ! python3 "$HARNESS_DIR/scripts/redact_artifacts.py" --check "$ARTIFACT_DIR"; then
     echo "error: failed to sanitize final E2E artifacts" >&2

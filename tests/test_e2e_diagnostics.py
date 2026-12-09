@@ -3,6 +3,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 
@@ -170,6 +171,66 @@ class AndroidClockTests(unittest.TestCase):
         self.assertEqual(
             e2e_diagnostics.format_android_clock("emulator-5554", measured),
             ">> android clock (emulator-5554): unavailable (FileNotFoundError)",
+        )
+
+
+APP = "io.customer.ios-sample.apn-spm.APN-UIKit"
+KILL = (
+    "2026-12-08 16:15:20.558 Df launchd_sim[3304:14962] [user/501/UIKitApplication:"
+    + APP + "[8dd4][rb-legacy] [18405]:] exited with exit reason (namespace: 15 code: 0x2182bad2)"
+    " - OS_REASON_RUNNINGBOARD | <RBSTerminateContext| code:0x2182BAD2 explanation:Timed-out"
+    " waiting for process [app<" + APP + "((null))>:18405] to invalidate assertion with"
+    " identifier 3312-18405-1852 and explanation 'Shared Background Assertion 21 for " + APP + "'."
+    " reportType:None maxTerminationResistance:Interactive>, ran for 582916ms"
+)
+
+
+class AppTerminationTests(unittest.TestCase):
+    def write_log(self, directory, lines):
+        log = Path(directory) / "device.log"
+        log.write_text("\n".join(lines) + "\n")
+        return log
+
+    def test_reports_each_termination_of_the_app_with_its_reason(self):
+        other_app = KILL.replace("UIKitApplication:" + APP, "UIKitApplication:com.example.other")
+        with tempfile.TemporaryDirectory() as directory:
+            log = self.write_log(directory, [
+                "2026-12-08 16:14:00.000 Df APN UIKit[18405:1] [io.customer.sdk:CIO] exited with exit reason",
+                other_app,
+                KILL,
+            ])
+
+            lines = e2e_diagnostics.app_terminations(log, APP)
+
+        self.assertEqual(lines[0], f">> iOS terminated {APP} 1 time(s) during the run")
+        self.assertEqual(len(lines), 2)
+        self.assertIn("2026-12-08 16:15:20.558 OS_REASON_RUNNINGBOARD 0x2182bad2", lines[1])
+        self.assertIn("(a background task did not end in time)", lines[1])
+        self.assertIn("Timed-out waiting for process", lines[1])
+        self.assertNotIn("reportType", lines[1])
+
+    def test_reports_none_and_a_missing_log_without_a_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = self.write_log(directory, ["2026-12-08 16:14:00.000 Df APN UIKit[1:1] started"])
+            none = e2e_diagnostics.app_terminations(log, APP)
+            missing = e2e_diagnostics.app_terminations(Path(directory) / "absent.log", APP)
+
+        self.assertEqual(none, [f">> iOS terminations of {APP}: none"])
+        self.assertIn("device log unavailable", missing[0])
+        with unittest.mock.patch.dict("os.environ", {"GITHUB_ACTIONS": "true"}):
+            self.assertIsNone(e2e_diagnostics.github_warning(none))
+
+    def test_github_warning_only_in_actions_and_escaped(self):
+        report = [">> iOS terminated app 1 time(s) during the run", ">>   t 100% done\nnext"]
+        with unittest.mock.patch.dict("os.environ", {"GITHUB_ACTIONS": "true"}):
+            warning = e2e_diagnostics.github_warning(report)
+        with unittest.mock.patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(e2e_diagnostics.github_warning(report))
+
+        self.assertEqual(
+            warning,
+            "::warning title=iOS terminated the sample app::"
+            "iOS terminated app 1 time(s) during the run / t 100%25 done%0Anext",
         )
 
 

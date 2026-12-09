@@ -104,11 +104,8 @@ appId: ${APP_ID}
     start: "50%,92%"
     end: "50%,20%"
     duration: 600
-- launchApp:
-    stopApp: false
-- extendedWaitUntil:
-    visible: "Live Activities"
-    timeout: 30000
+- runFlow:
+    file: shared/return_to_live_activities.yaml
 - takeScreenshot: artifacts/${LIVE_ACTIVITY_SCREENSHOT_PREFIX}_04_app_return
 - scrollUntilVisible:
     element:
@@ -183,8 +180,5 @@ appId: ${APP_ID}
     start: "50%,92%"
     end: "50%,20%"
     duration: 600
-- launchApp:
-    stopApp: false
-- extendedWaitUntil:
-    visible: "Live Activities"
-    timeout: 30000
+- runFlow:
+    file: shared/return_to_live_activities.yaml

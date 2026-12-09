@@ -12,10 +12,15 @@ Usage:
     e2e_diagnostics.py android-clock <adb serial>
         The emulator's wall clock minus the runner's, measured over adb. The
         SDK stamps events with the device clock; assertions run on the runner.
+    e2e_diagnostics.py app-terminations <device.log> <app id>
+        Each time iOS ended the sample app during the run, with its reason.
+        A flow may recover from it (the app relaunches), so it is reported
+        here, and as a GitHub warning in CI, rather than failing the run.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -179,6 +184,57 @@ def measure_android_clock(serial: str, samples: int = 3, run=subprocess.run, clo
     return best if best is not None else error
 
 
+# Termination codes from Apple's "EXC_CRASH (SIGKILL)" crash-report docs.
+TERMINATION_MEANINGS = {
+    "0x2182bad2": "a background task did not end in time",
+    "0xdead10cc": "it held a file lock or SQLite database while suspended",
+}
+TERMINATION_LINE = re.compile(
+    r"^(?P<time>\S+ \S+) .*?UIKitApplication:(?P<app>[^\[\]\s]+)\[.*?"
+    r"exited with exit reason \(namespace: (?P<namespace>\d+) code: (?P<code>0x[0-9a-fA-F]+)\)"
+    r"(?: - (?P<reason>\S+))?"
+    r"(?:.*?explanation:(?P<explanation>.*?)(?= reportType:|$))?"
+)
+EXPLANATION_CHARS = 240
+
+
+def app_terminations(log_path: Path, app_id: str) -> list[str]:
+    try:
+        lines = log_path.read_text(errors="replace").splitlines()
+    except OSError as error:
+        return [f">> iOS terminations of {app_id}: device log unavailable ({error.strerror})"]
+    found = []
+    for line in lines:
+        match = TERMINATION_LINE.match(line)
+        if match and match.group("app") == app_id:
+            found.append(match)
+    if not found:
+        return [f">> iOS terminations of {app_id}: none"]
+
+    report = [f">> iOS terminated {app_id} {len(found)} time(s) during the run"]
+    for match in found:
+        code = match.group("code").lower()
+        detail = f"{match.group('reason') or 'namespace ' + match.group('namespace')} {code}"
+        if code in TERMINATION_MEANINGS:
+            detail += f" ({TERMINATION_MEANINGS[code]})"
+        explanation = (match.group("explanation") or "").strip()
+        if len(explanation) > EXPLANATION_CHARS:
+            explanation = explanation[:EXPLANATION_CHARS] + "..."
+        if explanation:
+            detail += f": {explanation}"
+        report.append(f">>   {match.group('time')} {detail}")
+    return report
+
+
+def github_warning(report: list[str]) -> str | None:
+    if os.environ.get("GITHUB_ACTIONS") != "true" or len(report) < 2:
+        return None
+    message = " / ".join(line.removeprefix(">>").strip() for line in report)
+    for raw, escaped in (("%", "%25"), ("\r", "%0D"), ("\n", "%0A")):
+        message = message.replace(raw, escaped)
+    return f"::warning title=iOS terminated the sample app::{message}"
+
+
 def format_android_clock(serial: str, measured) -> str:
     if isinstance(measured, str):
         return f">> android clock ({serial}): unavailable ({measured})"
@@ -200,6 +256,14 @@ def main(argv: list[str]) -> int:
         return 0
     if len(argv) == 2 and argv[0] == "android-clock":
         print(format_android_clock(argv[1], measure_android_clock(argv[1])))
+        return 0
+    if len(argv) == 3 and argv[0] == "app-terminations":
+        report = app_terminations(Path(argv[1]), argv[2])
+        for line in report:
+            print(line)
+        warning = github_warning(report)
+        if warning:
+            print(warning)
         return 0
     print(__doc__.strip(), file=sys.stderr)
     return 2
