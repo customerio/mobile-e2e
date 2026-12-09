@@ -41,15 +41,17 @@ FPS = 10  # panel ticks per second: how finely step changes are placed
 SMOOTH_FPS = 30  # output rate when the device recording is smoother than FPS
 
 
-def output_frame_rate(device_avg_frame_rate: str | None) -> int:
+def output_frame_rate(device_r_frame_rate: str | None) -> int:
     """Frames per second to encode the annotated video at.
 
-    Android's screen recording is real video, so it keeps SMOOTH_FPS. iOS
-    frames are simulator screenshots that land seconds apart on CI, so FPS is
-    enough there, and encoding three times the frames only adds minutes.
+    iOS device.mp4 is simulator screenshots at a fixed rate that is seconds
+    per frame on CI, so FPS is enough, and encoding three times the frames
+    only adds minutes. Android's screen recording is variable-rate video (its
+    r_frame_rate is the 90 kHz time base, though it averages a few frames a
+    second), so it keeps SMOOTH_FPS for its bursts of motion.
     """
     try:
-        num, _, den = (device_avg_frame_rate or "").partition("/")
+        num, _, den = (device_r_frame_rate or "").partition("/")
         rate = float(num) / float(den or 1)
     except (ValueError, ZeroDivisionError):
         return SMOOTH_FPS
@@ -347,7 +349,7 @@ def main():
     # Determine device video dimensions + duration.
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height,duration,nb_frames,avg_frame_rate",
+         "-show_entries", "stream=width,height,duration,nb_frames,avg_frame_rate,r_frame_rate",
          "-of", "json", args.device],
         capture_output=True, text=True, check=True,
     )
@@ -406,7 +408,7 @@ def main():
             f"[1:v]scale={dw}:{dh},setsar=1[dev];"
             f"[0:v]scale={panel_w}:{panel_h},setsar=1[pan];"
             f"[dev][pan]hstack=inputs=2,"
-            f"fps={output_frame_rate(info.get('avg_frame_rate'))}[v]",
+            f"fps={output_frame_rate(info.get('r_frame_rate'))}[v]",
             "-map", "[v]",
             # End with the panel timeline, as the fixed-rate sequence did.
             "-t", f"{frame_count / FPS:.3f}",

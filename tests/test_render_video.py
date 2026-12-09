@@ -84,13 +84,16 @@ class PanelSegmentTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_PILLOW, "Pillow is required to render annotated video")
 class OutputFrameRateTests(unittest.TestCase):
-    def test_sparse_simulator_screenshots_use_the_panel_rate(self):
+    def test_simulator_screenshots_use_the_panel_rate(self):
+        # r_frame_rate of iOS device.mp4 from CI (one screenshot per ~10.7s)
+        # and from a fast local run.
         self.assertEqual(render_video.output_frame_rate("93351/1000000"), render_video.FPS)
         self.assertEqual(render_video.output_frame_rate("5/1"), render_video.FPS)
 
-    def test_smooth_screen_recording_keeps_the_smooth_rate(self):
+    def test_screen_recording_keeps_the_smooth_rate(self):
+        # Android screenrecord files report the 90 kHz time base.
+        self.assertEqual(render_video.output_frame_rate("90000/1"), render_video.SMOOTH_FPS)
         self.assertEqual(render_video.output_frame_rate("30/1"), render_video.SMOOTH_FPS)
-        self.assertEqual(render_video.output_frame_rate("2997/100"), render_video.SMOOTH_FPS)
 
     def test_unknown_rate_keeps_the_smooth_rate(self):
         for value in (None, "", "0/0", "n/a"):
@@ -108,14 +111,14 @@ class RenderVideoEndToEndTests(unittest.TestCase):
         ).stdout
         return json.loads(out)["streams"][0]
 
-    def render(self, directory, device_rate):
+    def render(self, directory, device_args):
         device = directory / "device.mp4"
         subprocess.run(
-            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
-             "-i", f"testsrc=size=294x640:rate={device_rate}:duration=12",
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", *device_args,
              "-pix_fmt", "yuv420p", str(device)],
             check=True,
         )
+        device_duration = float(self.probe(device)["duration"])
         rec_started_ms = 1_000_000
         commands = [
             {"command": {"tapOnElement": {"selector": {"textRegex": "Login"}}},
@@ -133,22 +136,31 @@ class RenderVideoEndToEndTests(unittest.TestCase):
              "--out", str(out)],
             check=True, capture_output=True,
         )
-        return self.probe(out)
+        return device_duration, self.probe(out)
 
-    def test_sparse_device_video_renders_full_length_at_the_panel_rate(self):
+    def test_screenshot_video_renders_full_length_at_the_panel_rate(self):
+        # Like iOS device.mp4: one frame every two seconds at a fixed rate.
         with tempfile.TemporaryDirectory() as directory:
-            info = self.render(Path(directory), "1/2")
+            device_duration, info = self.render(
+                Path(directory), ["-i", "testsrc=size=294x640:rate=1/2:duration=12"],
+            )
 
         self.assertEqual((int(info["width"]), int(info["height"])), (294 + 720, 640))
         self.assertEqual(info["avg_frame_rate"], f"{render_video.FPS}/1")
-        self.assertAlmostEqual(float(info["duration"]), 12.1, delta=0.15)
+        self.assertAlmostEqual(float(info["duration"]), device_duration, delta=0.15)
 
-    def test_smooth_device_video_keeps_the_smooth_rate(self):
+    def test_bursty_screen_recording_keeps_the_smooth_rate(self):
+        # Like Android screenrecord: frames only while the screen moves, so a
+        # low average rate with bursts at full speed.
         with tempfile.TemporaryDirectory() as directory:
-            info = self.render(Path(directory), "30")
+            device_duration, info = self.render(
+                Path(directory),
+                ["-i", "testsrc=size=294x640:rate=30:duration=12",
+                 "-vf", "select='lt(mod(t,4),0.5)'", "-fps_mode", "vfr"],
+            )
 
         self.assertEqual(info["avg_frame_rate"], f"{render_video.SMOOTH_FPS}/1")
-        self.assertAlmostEqual(float(info["duration"]), 12.1, delta=0.15)
+        self.assertAlmostEqual(float(info["duration"]), device_duration, delta=0.15)
 
 
 if __name__ == "__main__":
