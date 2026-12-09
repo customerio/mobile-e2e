@@ -12,12 +12,13 @@ Usage:
         --device <out>/device.mp4 \
         --rec-started-ms <epoch_ms> \
         --sink <out>/sink.jsonl \
-        --out <out>/annotated.mp4
+        --out <out>/annotated.mp4 \
+        [--output-fps 10]
 
-The panel is sampled FPS times a second, but a PNG is written only when what
-it shows changes; ffmpeg holds each PNG for its run of ticks and composites
-it beside the device video. PIL renders the panels because drawtext+long
-labels in ffmpeg is painful.
+The panel is a PNG sequence at FPS. A PNG is drawn only when what the panel
+shows changes; unchanged ticks are hard links to the last drawn one. ffmpeg
+composites the sequence beside the device video. PIL renders the panels
+because drawtext+long labels in ffmpeg is painful.
 """
 import argparse
 import json
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -37,25 +39,7 @@ except ImportError:
 
 PANEL_W = 720
 PANEL_H = 1280  # will stretch to device video height
-FPS = 10  # panel ticks per second: how finely step changes are placed
-SMOOTH_FPS = 30  # output rate when the device recording is smoother than FPS
-
-
-def output_frame_rate(device_r_frame_rate: str | None) -> int:
-    """Frames per second to encode the annotated video at.
-
-    iOS device.mp4 is simulator screenshots at a fixed rate that is seconds
-    per frame on CI, so FPS is enough, and encoding three times the frames
-    only adds minutes. Android's screen recording is variable-rate video (its
-    r_frame_rate is the 90 kHz time base, though it averages a few frames a
-    second), so it keeps SMOOTH_FPS for its bursts of motion.
-    """
-    try:
-        num, _, den = (device_r_frame_rate or "").partition("/")
-        rate = float(num) / float(den or 1)
-    except (ValueError, ZeroDivisionError):
-        return SMOOTH_FPS
-    return FPS if 0 < rate <= FPS else SMOOTH_FPS
+FPS = 10  # panel fps; ffmpeg will conform device video to this
 
 
 def summarize_command(cmd: dict) -> tuple[str, str]:
@@ -166,23 +150,35 @@ def pick_font(size: int):
     return ImageFont.load_default()
 
 
-def current_step_index(t_s: float, steps: list[dict]) -> int:
-    """First step running at t; if none, the latest step started before t."""
-    for i, s in enumerate(steps):
-        if s["start_s"] <= t_s <= s["end_s"]:
-            return i
+class PanelState(NamedTuple):
+    """Everything the panel draws. The panel is drawn from this alone, so two
+    ticks with equal states show identical images."""
+    # The clock shows whole seconds: the device frames beside it arrive
+    # seconds apart, and a finer clock would need a new image every tick.
+    second: int
+    current_idx: int
+    current_running: bool
+    sink_idx: int  # backend result shown, or -1 for none
+
+
+def panel_state(t_s: float, steps: list[dict], sink_events: list[dict]) -> PanelState:
+    # Find current step: first where start_s <= t <= end_s; if none, latest before t.
     current_idx = -1
     for i, s in enumerate(steps):
-        if s["start_s"] <= t_s:
+        if s["start_s"] <= t_s <= s["end_s"]:
             current_idx = i
-    return current_idx
+            break
+    if current_idx < 0:
+        for i, s in enumerate(steps):
+            if s["start_s"] <= t_s:
+                current_idx = i
+    current_running = (
+        current_idx >= 0
+        and (steps[current_idx]["status"] == "RUNNING" or steps[current_idx]["end_s"] > t_s)
+    )
 
-
-def visible_sink_event(t_s: float, sink_events: list[dict]) -> int:
-    """Index of the backend result shown at t, or -1 when the panel is hidden.
-
-    The panel shows the latest assertion result that has arrived by t, for 12s.
-    """
+    # Backend panel: the latest sink event that has arrived by now, shown
+    # while it is within the last 12s (fresh).
     latest = -1
     for i, ev in enumerate(sink_events):
         if ev.get("kind") != "assert_message":
@@ -191,38 +187,13 @@ def visible_sink_event(t_s: float, sink_events: list[dict]) -> int:
             continue
         if latest < 0 or ev["_t"] > sink_events[latest]["_t"]:
             latest = i
-    if latest >= 0 and t_s - sink_events[latest]["_t"] <= 12:
-        return latest
-    return -1
+    sink_idx = latest if latest >= 0 and t_s - sink_events[latest]["_t"] <= 12 else -1
 
-
-def panel_state(t_s: float, steps: list[dict], sink_events: list[dict]) -> tuple:
-    """Everything the panel draws at t, so equal states mean identical images."""
-    current_idx = current_step_index(t_s, steps)
-    current_running = (
-        current_idx >= 0
-        and (steps[current_idx]["status"] == "RUNNING" or steps[current_idx]["end_s"] > t_s)
-    )
-    return (int(t_s), current_idx, current_running, visible_sink_event(t_s, sink_events))
-
-
-def panel_segments(frame_count: int, steps: list[dict], sink_events: list[dict]) -> list[tuple[int, int]]:
-    """(first tick, tick count) for each run of FPS ticks with the same panel."""
-    segments: list[tuple[int, int]] = []
-    previous = None
-    for f in range(frame_count):
-        state = panel_state(f / FPS, steps, sink_events)
-        if state == previous:
-            first, ticks = segments[-1]
-            segments[-1] = (first, ticks + 1)
-        else:
-            segments.append((f, 1))
-            previous = state
-    return segments
+    return PanelState(int(t_s), current_idx, current_running, sink_idx)
 
 
 def render_panel_frame(
-    t_s: float,
+    state: PanelState,
     steps: list[dict],
     sink_events: list[dict],
     title: str,
@@ -236,14 +207,12 @@ def render_panel_frame(
     img = Image.new("RGB", (w, h), (247, 250, 252))
     d = ImageDraw.Draw(img)
 
-    # Header. The clock shows whole seconds: the device frames it sits beside
-    # arrive seconds apart, and a finer clock would force a new panel image
-    # (and a slower render) for every tick.
+    # Header.
     d.rectangle([(0, 0), (w, 70)], fill=(26, 32, 44))
     d.text((20, 16), f"Maestro E2E \u2014 {title}", font=f_h1, fill=(255, 255, 255))
-    d.text((20, 44), f"t = {int(t_s):4d}s", font=f_small, fill=(160, 174, 192))
+    d.text((20, 44), f"t = {state.second:4d}s", font=f_small, fill=(160, 174, 192))
 
-    current_idx = current_step_index(t_s, steps)
+    current_idx = state.current_idx
 
     # Progress bar
     total = len(steps)
@@ -269,7 +238,7 @@ def render_panel_frame(
         is_past = i < current_idx
         status = s["status"]
         if is_current:
-            bg = (255, 250, 205) if status == "RUNNING" or s["end_s"] > t_s else (
+            bg = (255, 250, 205) if state.current_running else (
                 (230, 255, 240) if status == "COMPLETED" else (255, 245, 245)
             )
             d.rectangle([(10, y - 2), (w - 10, y + row_h - 4)], fill=bg, outline=(203, 213, 224))
@@ -291,10 +260,9 @@ def render_panel_frame(
         label = f"{verb}  {detail}" if detail else verb
         d.text((60, y + 4), label, font=f_body, fill=(26, 32, 44) if is_current or is_past else (113, 128, 150))
 
-    # Backend panel: the latest assertion result that has arrived, while fresh.
-    latest_idx = visible_sink_event(t_s, sink_events)
-    if latest_idx >= 0:
-        latest = sink_events[latest_idx]
+    # Backend panel.
+    if state.sink_idx >= 0:
+        latest = sink_events[state.sink_idx]
         panel_top = h - 260
         is_match = latest.get("result") == "match"
         bg = (230, 255, 240) if is_match else (255, 245, 245)
@@ -327,6 +295,11 @@ def main():
     ap.add_argument("--sink", default=None)
     ap.add_argument("--title", default="SDK flow")
     ap.add_argument("--out", required=True)
+    ap.add_argument(
+        "--output-fps", type=int, default=30,
+        help="Frame rate of annotated.mp4. A device video of sparse screenshots "
+             "gains nothing above the panel's own rate (%d)." % FPS,
+    )
     args = ap.parse_args()
 
     commands_path = Path(args.commands)
@@ -349,7 +322,7 @@ def main():
     # Determine device video dimensions + duration.
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height,duration,nb_frames,avg_frame_rate,r_frame_rate",
+         "-show_entries", "stream=width,height,duration,nb_frames,avg_frame_rate",
          "-of", "json", args.device],
         capture_output=True, text=True, check=True,
     )
@@ -375,43 +348,45 @@ def main():
     f_small = pick_font(14)
     f_mono = pick_font(16)
 
-    # Render one panel image per run of ticks that look the same, and hold it
-    # for that run's length. The panel only changes when a step starts or
-    # ends, a backend result appears or expires, or the clock's second turns.
+    # Render overlay frames at FPS to a tmp dir. The panel changes only when
+    # a step starts or ends, a backend result appears or expires, or the
+    # clock's second turns, so most ticks link to the previous tick's PNG.
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         frame_count = int(duration * FPS) + 1
-        segments = panel_segments(frame_count, steps, sink_events)
-        concat_lines = ["ffconcat version 1.0"]
-        for n, (first_tick, ticks) in enumerate(segments):
+        drawn_state = drawn_path = None
+        for f in range(frame_count):
+            state = panel_state(f / FPS, steps, sink_events)
+            path = td_p / f"p_{f:05d}.png"
+            if state == drawn_state:
+                os.link(drawn_path, path)
+                continue
             img = render_panel_frame(
-                first_tick / FPS, steps, sink_events, args.title,
+                state, steps, sink_events, args.title,
                 panel_w, panel_h, f_h1, f_body, f_small, f_mono,
             )
-            name = f"p_{n:05d}.png"
-            img.save(td_p / name, compress_level=1)
-            concat_lines += [f"file '{name}'", f"duration {ticks / FPS:.3f}"]
-        # The concat demuxer ignores the last entry's duration unless its file
-        # is listed once more.
-        concat_lines.append(f"file 'p_{len(segments) - 1:05d}.png'")
-        panel_list = td_p / "panel.ffconcat"
-        panel_list.write_text("\n".join(concat_lines) + "\n")
+            img.save(path)
+            drawn_state, drawn_path = state, path
 
-        # Build the final video: hstack device + panel. The fps filter places
-        # each held panel on the tick it starts at; output-side -r rounds some
-        # changes onto the tick before.
+        # Build the final video: hstack device + panel sequence.
+        # Panel frames are a constant-FPS sequence.
+        overlay_pattern = str(td_p / "p_%05d.png")
+        total_w = dw + panel_w
+        total_h = dh
+
         cmd = [
             "ffmpeg", "-y",
-            "-f", "concat", "-i", str(panel_list),
+            "-r", str(FPS), "-i", overlay_pattern,
             "-i", args.device,
             "-filter_complex",
-            f"[1:v]scale={dw}:{dh},setsar=1[dev];"
+            # Put device frames on the output's frame grid first. Otherwise
+            # hstack also emits frames between panel ticks, and output-side
+            # -r then moves some panel changes a tick early.
+            f"[1:v]fps={args.output_fps},scale={dw}:{dh},setsar=1[dev];"
             f"[0:v]scale={panel_w}:{panel_h},setsar=1[pan];"
-            f"[dev][pan]hstack=inputs=2,"
-            f"fps={output_frame_rate(info.get('r_frame_rate'))}[v]",
+            f"[dev][pan]hstack=inputs=2[v]",
             "-map", "[v]",
-            # End with the panel timeline, as the fixed-rate sequence did.
-            "-t", f"{frame_count / FPS:.3f}",
+            "-r", str(args.output_fps),
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-pix_fmt", "yuv420p",
             args.out,
