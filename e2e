@@ -270,7 +270,7 @@ validate_generated_config_value() {
 }
 
 configure_sample_from_shared_env() {
-  local workspace_name="${E2E_WORKSPACE_NAME:-Mobile E2E}"
+  local workspace_name="${E2E_WORKSPACE_NAME:-E2E}"
   if [[ "$PLATFORM" == "android" && -n "${ANDROID_CDP_API_KEY:-}" && -n "${ANDROID_SITE_ID:-}" ]]; then
     validate_generated_config_value "ANDROID_CDP_API_KEY" "$ANDROID_CDP_API_KEY"
     validate_generated_config_value "ANDROID_SITE_ID" "$ANDROID_SITE_ID"
