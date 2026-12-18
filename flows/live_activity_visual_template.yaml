@@ -70,8 +70,7 @@ appId: ${APP_ID}
 - assertTrue: ${output.live_instance_id === output.visual_start_instance_id}
 - takeScreenshot: artifacts/${LIVE_ACTIVITY_SCREENSHOT_PREFIX}_02_update
 
-# `pressKey: Lock` exposes the full system-owned Lock Screen presentation while
-# the original screen retains the local handle needed for the end operation.
+# `pressKey: Lock` exposes the full system-owned Lock Screen presentation.
 - pressKey: Lock
 - waitForAnimationToEnd:
     timeout: 2000

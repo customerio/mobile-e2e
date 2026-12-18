@@ -697,8 +697,9 @@ collect_device_logs() {
       'CustomerIO:V' '[CIO]:V' 'AndroidRuntime:E' 'ActivityManager:W' '*:S' \
       >"$ARTIFACT_DIR/device.log" 2>&1 || true
   else
+    # runningboardd's lines about the app say why iOS suspended or ended it.
     xcrun simctl spawn "$DEVICE_ID" log show --last 20m --style compact \
-      --predicate 'process == "APN UIKit" OR subsystem CONTAINS "customer"' \
+      --predicate 'process == "APN UIKit" OR subsystem CONTAINS "customer" OR (process == "runningboardd" AND eventMessage CONTAINS "APN-UIKit")' \
       >"$ARTIFACT_DIR/device.log" 2>&1 || true
   fi
 }
