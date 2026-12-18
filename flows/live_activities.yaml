@@ -190,7 +190,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
       id: "live_activity_end_all"
     direction: UP
     timeout: 15000
-    centerElement: false
+    # Centred: scrolling up can stop with the button under the status bar, which eats the tap
+    centerElement: true
 - tapOn:
     id: "live_activity_end_all"
 - scrollUntilVisible:
@@ -555,7 +556,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
       id: "live_activity_end_all"
     direction: UP
     timeout: 15000
-    centerElement: false
+    # Centred: scrolling up can stop with the button under the status bar, which eats the tap
+    centerElement: true
 - tapOn:
     id: "live_activity_end_all"
 - scrollUntilVisible:
