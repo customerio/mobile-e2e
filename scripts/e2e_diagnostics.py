@@ -196,6 +196,8 @@ TERMINATION_LINE = re.compile(
     r"(?:.*?explanation:(?P<explanation>.*?)(?= reportType:|$))?"
 )
 EXPLANATION_CHARS = 240
+# Maestro's stopApp ends the app with this explanation; the live activities flow stops it on purpose.
+DELIBERATE_STOP = "Terminating for automation testing."
 
 
 def app_terminations(log_path: Path, app_id: str) -> list[str]:
@@ -207,6 +209,8 @@ def app_terminations(log_path: Path, app_id: str) -> list[str]:
     for line in lines:
         match = TERMINATION_LINE.match(line)
         if match and match.group("app") == app_id:
+            if (match.group("explanation") or "").strip() == DELIBERATE_STOP:
+                continue
             found.append(match)
     if not found:
         return [f">> iOS terminations of {app_id}: none"]

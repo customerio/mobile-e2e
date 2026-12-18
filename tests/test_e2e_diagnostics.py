@@ -209,6 +209,22 @@ class AppTerminationTests(unittest.TestCase):
         self.assertIn("Timed-out waiting for process", lines[1])
         self.assertNotIn("reportType", lines[1])
 
+    def test_skips_the_stop_the_flow_makes_on_purpose(self):
+        stop = (
+            "2026-12-18 11:32:22.335 Df launchd_sim[3196:148af] [user/501/UIKitApplication:"
+            + APP + "[5348][rb-legacy] [22933]:] exited with exit reason (namespace: 15 code: 0x0)"
+            " - OS_REASON_RUNNINGBOARD | <RBSTerminateContext| explanation:Terminating for automation"
+            " testing. reportType:None maxTerminationResistance:Absolute>, ran for 203993ms"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            only_stop = e2e_diagnostics.app_terminations(self.write_log(directory, [stop]), APP)
+            stop_and_kill = e2e_diagnostics.app_terminations(self.write_log(directory, [stop, KILL]), APP)
+
+        self.assertEqual(only_stop, [f">> iOS terminations of {APP}: none"])
+        self.assertEqual(stop_and_kill[0], f">> iOS terminated {APP} 1 time(s) during the run")
+        self.assertEqual(len(stop_and_kill), 2)
+        self.assertIn("0x2182bad2", stop_and_kill[1])
+
     def test_reports_none_and_a_missing_log_without_a_warning(self):
         with tempfile.TemporaryDirectory() as directory:
             log = self.write_log(directory, ["2026-12-08 16:14:00.000 Df APN UIKit[1:1] started"])
