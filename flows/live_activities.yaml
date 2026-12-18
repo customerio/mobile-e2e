@@ -190,7 +190,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
       id: "live_activity_end_all"
     direction: UP
     timeout: 15000
-    centerElement: false
+    # Centred: scrolling up can stop with the button under the status bar, which eats the tap
+    centerElement: true
 - tapOn:
     id: "live_activity_end_all"
 - scrollUntilVisible:
@@ -319,8 +320,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
             MAX_WAIT_MS: "20000"
       - assertTrue: ${output.live_status_ok === "true"}
 
-# Capture the full system-owned Lock Screen card while the original screen still
-# owns the local handle needed for the subsequent SDK end operation.
+# Capture the full system-owned Lock Screen card. iOS can end the app here (see
+# shared/return_to_live_activities.yaml); the relaunch step below covers that.
 - pressKey: Lock
 - waitForAnimationToEnd:
     timeout: 2000
@@ -372,6 +373,15 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
     commands:
       - tapOn: "Continue"
 
+# --- Relaunch while the activity is running ---
+# A relaunched app has a new Live Activities screen with no handle in memory.
+# End the app on purpose so every run proves the screen re-attaches the running
+# activity and the end below reaches it, instead of only on runs where iOS
+# happened to end the app during the Lock Screen steps.
+- stopApp
+- runFlow:
+    file: shared/return_to_live_activities.yaml
+
 # --- Local ActivityKit end ---
 - scrollUntilVisible:
     element:
@@ -379,6 +389,13 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
     direction: DOWN
     timeout: 15000
     centerElement: true
+# "Start" here means the screen lost the running activity, and the tap below
+# would start a second one.
+- extendedWaitUntil:
+    visible:
+      id: "live_activity_segments_toggle"
+      text: "End Segments.*"
+    timeout: 15000
 - tapOn:
     id: "live_activity_segments_toggle"
 - scrollUntilVisible:
@@ -539,7 +556,8 @@ name: Live Activities — SDK lifecycle and optional backend/APNs delivery
       id: "live_activity_end_all"
     direction: UP
     timeout: 15000
-    centerElement: false
+    # Centred: scrolling up can stop with the button under the status bar, which eats the tap
+    centerElement: true
 - tapOn:
     id: "live_activity_end_all"
 - scrollUntilVisible:
